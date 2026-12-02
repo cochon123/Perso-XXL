@@ -557,16 +557,15 @@ button {
 .sent-thumb {
   display: block;
   max-width: 100%;
-  max-height: 120px;
-  object-fit: contain;
+  max-height: 160px;
   background: #000;
   border-radius: 10px;
 }
 
+/* Two or more side by side, keeping their proportions. */
 .sent-thumbs:has(.sent-thumb:nth-child(2)) .sent-thumb {
-  width: 72px;
-  height: 72px;
-  object-fit: cover;
+  max-width: calc(50% - 3px);
+  max-height: 100px;
 }
 
 /* ---- picking: the frame shrinks to this strip so the page can be clicked ---- */

@@ -29,8 +29,9 @@ export const RPC = Object.freeze({
   PICKER_CLEAR: "pxxl:picker-clear",
   /**
    * content → panel: `{type, open, url, picking, chips: [{id, label}]}`, sent with `runtime.sendMessage` whenever the
-   * panel is shown or hidden, the page URL changes, picking starts or ends, or the picked elements change. The panel only trusts it when
-   * `sender.tab.id` is its own tab.
+   * panel is shown or hidden, the page URL changes, picking starts or ends, or the picked elements change. The background re-sends it
+   * to the tab with `tabId` added (Firefox does not deliver a content script's message to an extension frame); the
+   * panel only trusts what comes from the background (no `sender.tab`) for its own tab.
    */
   PAGE_STATE: "pxxl:page-state",
   /** options/panel → background: `{bridges: [{port, role, bridgeVersion, agents}], unpaired: boolean}`. */

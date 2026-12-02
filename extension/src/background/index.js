@@ -89,6 +89,7 @@ const bridgeStatus = () => ({ bridges: bridges.status(), unpaired: bridges.isUnp
 const pairingInfo = ({ secret, keyId }) => ({ code: formatPairCode(secret), keyId });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (panelRelay.handleState(message, sender)) return false;
   if (panelRelay.handle(message, sender)) {
     sendResponse({ ok: true });
     return false;

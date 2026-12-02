@@ -33,6 +33,17 @@ export function createPanelRelay({ tabs, panelUrl }) {
       tabs.sendMessage(sender.tab.id, forwarded, { frameId: 0 }).catch(() => {});
       return true;
     },
+    /**
+     * The page state from a tab's content script, on to the panel frames of that tab. Firefox does not deliver a
+     * content script's runtime.sendMessage to an extension frame embedded in a web page, tabs.sendMessage does reach
+     * it; so the background re-sends what only the top frame's content script (not a page, not the panel) may say.
+     */
+    handleState(message, sender) {
+      if (message?.type !== RPC.PAGE_STATE || !sender?.tab || sender.frameId !== 0 || sender.url?.startsWith(panelUrl)) return false;
+      const { open, url, picking, chips } = message;
+      tabs.sendMessage(sender.tab.id, { type: RPC.PAGE_STATE, tabId: sender.tab.id, open, url, picking, chips }).catch(() => {});
+      return true;
+    },
     /** The tab the panel is in, as the panel needs it, or null. */
     tabOf: (sender) => (isPanelSender(sender, panelUrl) ? { id: sender.tab.id, url: sender.tab.url ?? "" } : null),
   };

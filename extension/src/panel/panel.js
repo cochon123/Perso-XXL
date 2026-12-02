@@ -98,7 +98,8 @@ function createPanel({ store }) {
   // Only the content script of our own tab may tell us about the page.
   function onPageMessage(message, sender) {
     if (message?.type !== RPC.PAGE_STATE) return;
-    if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || tabId == null || sender.tab?.id !== tabId) return;
+    // Relayed by the background, which checked that it came from the top frame of this very tab.
+    if (sender.id !== chrome.runtime.id || sender.tab || tabId == null || message.tabId !== tabId) return;
     pageUrl = String(message.url ?? "");
     chips = Array.isArray(message.chips) ? message.chips : [];
     picking = Boolean(message.picking);
@@ -325,6 +326,7 @@ function createPanel({ store }) {
     autosize();
     attachments = [];
     renderAttachments();
+    showNotice([]);
     addUserBubble(typed, sent);
     const hint = sent.picks.length
       ? `\n\n[The user picked ${sent.picks.length} element(s) on the page with the picker. Call get_user_selection to see them.]`

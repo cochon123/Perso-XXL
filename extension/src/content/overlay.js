@@ -63,6 +63,13 @@ const HOST_STYLE = {
   overflow: "visible",
   "pointer-events": "none",
   "z-index": "2147483646",
+  // A page's own CSS (or a modification's) must not be able to hide or distort our layer.
+  visibility: "visible",
+  opacity: "1",
+  transform: "none",
+  filter: "none",
+  "clip-path": "none",
+  contain: "none",
 };
 
 /** `mode` is "closed" except in tests, which need to look inside. */

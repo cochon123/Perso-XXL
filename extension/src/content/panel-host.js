@@ -102,6 +102,8 @@ export function createPanelHost({ runtime = chrome.runtime, overlayMode = "close
       src: runtime.getURL(PANEL_PAGE),
       title: "Perso XXL",
       referrerpolicy: "no-referrer",
+      // The panel's "Copy" buttons use the Clipboard API, which a cross-origin frame may not use otherwise.
+      allow: "clipboard-write",
     });
     // The page can still reach the frame as `window.frames[n]` and navigate it somewhere else, which would put the
     // page's own content under our chrome. The panel loads exactly once, so any later load is thrown away.

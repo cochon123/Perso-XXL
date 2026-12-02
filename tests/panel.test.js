@@ -35,6 +35,20 @@ describe("panel relay (background)", () => {
     expect(tabs.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("re-sends the page state of a tab's top frame to that tab, and nothing else", () => {
+    const { tabs, relay } = newRelay();
+    const state = { type: RPC.PAGE_STATE, open: true, url: "https://site.test/", picking: false, chips: [{ id: 1, label: "p" }], evil: "x" };
+    const content = { tab: { id: 7 }, frameId: 0, url: "https://site.test/" };
+    expect(relay.handleState(state, content)).toBe(true);
+    expect(tabs.sendMessage).toHaveBeenCalledWith(7, { type: RPC.PAGE_STATE, tabId: 7, open: true, url: "https://site.test/", picking: false, chips: [{ id: 1, label: "p" }] });
+    tabs.sendMessage.mockClear();
+    expect(relay.handleState(state, { ...content, frameId: 2 })).toBe(false); // a frame inside the page
+    expect(relay.handleState(state, { tab: { id: 7 }, frameId: 0, url: PANEL_URL })).toBe(false); // the panel itself
+    expect(relay.handleState(state, { frameId: 0, url: "chrome-extension://abc/options.html" })).toBe(false); // no tab
+    expect(relay.handleState({ type: "pxxl:other" }, content)).toBe(false);
+    expect(tabs.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("tells the panel which tab it is in", () => {
     const { relay } = newRelay();
     expect(relay.tabOf(panelSender)).toEqual({ id: 7, url: "https://site.test/" });
