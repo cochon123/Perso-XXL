@@ -160,12 +160,12 @@ export function createBridgeClient({
   }
 
   /** Start a local CLI run through a bridge. `onEvent` receives agent_event payloads. */
-  function startAgentRun({ agent, prompt, tabId, onEvent }) {
+  function startAgentRun({ agent, prompt, tabId, images = [], onEvent }) {
     const conn = findAgent(agent);
     if (!conn) throw new Error(`No connected bridge can run ${agent}.`);
     const id = crypto.randomUUID();
     runs.set(id, { conn, onEvent });
-    send(conn.ws, { type: MSG.AGENT_RUN, id, agent, prompt, tabId });
+    send(conn.ws, { type: MSG.AGENT_RUN, id, agent, prompt, tabId, ...(images.length && { images }) });
     return {
       cancel() {
         if (runs.delete(id)) send(conn.ws, { type: MSG.AGENT_CANCEL, id });

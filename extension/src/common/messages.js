@@ -12,16 +12,24 @@ export const RPC = Object.freeze({
   PANEL_OPENED: "pxxl:panel-opened",
   /**
    * panel → background → content script of the same tab (the background checks the sender is the panel page
-   * and forwards `{type, id?}` with `tabs.sendMessage`). Ask for the page state, hide the panel, start the
-   * element picker, or drop one picked element.
+   * and forwards `{type, id?}` with `tabs.sendMessage`). Ask for the page state, hide the panel, and drive the
+   * element picker and the picked elements.
    */
   PANEL_READY: "pxxl:panel-ready",
   PANEL_CLOSE: "pxxl:panel-close",
   PICKER_START: "pxxl:picker-start",
+  /** Stop picking and keep what was picked / stop picking and drop what this round picked. */
+  PICKER_DONE: "pxxl:picker-done",
+  PICKER_CANCEL: "pxxl:picker-cancel",
   PICKER_REMOVE: "pxxl:picker-remove",
+  /** `{id}`: emphasize that picked element on the page (no id: stop emphasizing) / scroll it into view. */
+  PICKER_HIGHLIGHT: "pxxl:picker-highlight",
+  PICKER_REVEAL: "pxxl:picker-reveal",
+  /** Forget every picked element (the message that used them has finished). */
+  PICKER_CLEAR: "pxxl:picker-clear",
   /**
-   * content → panel: `{type, open, url, chips: [{id, label}]}`, sent with `runtime.sendMessage` whenever the panel
-   * is shown or hidden, the page URL changes or the picked elements change. The panel only trusts it when
+   * content → panel: `{type, open, url, picking, chips: [{id, label}]}`, sent with `runtime.sendMessage` whenever the
+   * panel is shown or hidden, the page URL changes, picking starts or ends, or the picked elements change. The panel only trusts it when
    * `sender.tab.id` is its own tab.
    */
   PAGE_STATE: "pxxl:page-state",

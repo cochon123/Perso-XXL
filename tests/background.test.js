@@ -807,6 +807,15 @@ describe("bridge client", () => {
     expect(events.map((e) => e.kind)).toEqual(["text", "error"]);
   });
 
+  it("adds the user's images to agent_run only when there are some", async () => {
+    const { client, socket: a } = await pairedConnection({ agents: ["claude"] });
+    const png = { mimeType: "image/png", data: "iVBORw0KGgo=" };
+    client.startAgentRun({ agent: "claude", prompt: "p", tabId: 3, onEvent() {} });
+    expect(a.sent.at(-1)).not.toHaveProperty("images");
+    client.startAgentRun({ agent: "claude", prompt: "p", tabId: 3, images: [png], onEvent() {} });
+    expect(a.sent.at(-1)).toMatchObject({ type: MSG.AGENT_RUN, images: [png] });
+  });
+
   it("sends agent_cancel", async () => {
     const { client, socket: a } = await pairedConnection({ agents: ["codex"] });
     const run = client.startAgentRun({ agent: "codex", prompt: "p", tabId: 1, onEvent() {} });

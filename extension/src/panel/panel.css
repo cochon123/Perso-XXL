@@ -25,6 +25,7 @@ body {
 }
 
 .panel {
+  position: relative;
   --bg: #0d0610;
   --surface: #1e1018;
   --surface-2: #2a111e;
@@ -363,34 +364,102 @@ button {
   color: rgba(250, 248, 249, 0.38);
 }
 
+/* What is attached to the next message: numbered picked elements (numbers match the marks drawn on the page) and images. */
+.attach-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 2px 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.attach-note svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
 
-.chips:not(:empty) {
+.chips:not(:empty),
+.thumbs:not(:empty) {
   margin-bottom: 8px;
 }
 
 .chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
   max-width: 100%;
-  padding: 3px 4px 3px 10px;
+  min-width: 0;
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--accent);
   border-radius: 999px;
   font-size: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  transition: background 120ms, box-shadow 120ms;
 }
 
-.chip button {
-  width: 20px;
-  height: 20px;
+.chip:hover,
+.chip:focus-within {
+  background: rgba(255, 45, 122, 0.26);
+  box-shadow: 0 0 0 2px rgba(255, 45, 122, 0.35);
+}
+
+.chip.locked {
+  border-style: dashed;
+  opacity: 0.8;
+}
+
+.chip-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 8px 2px 3px;
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+}
+
+.chip-body:only-child {
+  padding-right: 10px;
+}
+
+.chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The number in the same pink badge the page draws over the element. */
+.num {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  background: var(--accent);
+  border-radius: 9px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.chip-x {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-right: 2px;
   padding: 0;
   background: transparent;
   border: 0;
@@ -398,8 +467,193 @@ button {
   line-height: 1;
 }
 
-.chip button:hover {
-  background: rgba(255, 45, 122, 0.3);
+.chip-x:hover {
+  background: rgba(255, 45, 122, 0.4);
+}
+
+.thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.thumb {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  background: #000;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 9px;
+  object-fit: cover;
+}
+
+.thumb button {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: var(--accent);
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.thumb button:hover {
+  background: var(--accent-hover);
+}
+
+.notice {
+  margin: 0 2px 8px;
+  padding: 6px 10px;
+  background: #2b0f16;
+  border: 1px solid rgba(255, 90, 90, 0.5);
+  border-radius: 10px;
+  font-size: 12px;
+}
+
+/* What the user sent: the bubble keeps the attachments. */
+.bubble .sent {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bubble .sent:not(:first-child) {
+  margin-top: 8px;
+}
+
+.tags,
+.sent-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 1px 8px 1px 2px;
+  background: rgba(0, 0, 0, 0.28);
+  border-radius: 999px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sent-thumb {
+  display: block;
+  max-width: 100%;
+  max-height: 120px;
+  object-fit: contain;
+  background: #000;
+  border-radius: 10px;
+}
+
+.sent-thumbs:has(.sent-thumb:nth-child(2)) .sent-thumb {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+}
+
+/* ---- picking: the frame shrinks to this strip so the page can be clicked ---- */
+.pickbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 100%;
+  padding: 10px 12px;
+  background: var(--surface-2);
+}
+
+.panel.picking > :not(.pickbar) {
+  display: none !important;
+}
+
+.pickbar-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.pickbar-text strong {
+  font-size: 13px;
+}
+
+.pickbar-text span {
+  color: var(--muted);
+}
+
+.pickbar button:not(.icon-btn) {
+  flex: none;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0;
+  border-radius: 10px;
+  font-size: 12.5px;
+}
+
+.pickbar-done {
+  background: var(--accent) !important;
+  font-weight: 600;
+}
+
+/* Pressed state of the pick button. */
+.icon-btn.pick.active {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(255, 45, 122, 0.35);
+}
+
+.icon-btn.pick.active:hover {
+  background: var(--accent-hover);
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Shown while image files are dragged over the panel. */
+.drop {
+  position: absolute;
+  inset: 8px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: rgba(13, 6, 16, 0.86);
+  border: 2px dashed var(--accent);
+  border-radius: 16px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.drop svg {
+  width: 30px;
+  height: 30px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 /* ---- "This page" ---- */

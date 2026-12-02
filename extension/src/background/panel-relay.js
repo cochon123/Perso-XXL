@@ -7,7 +7,17 @@ import { RPC } from "../common/messages.js";
 export const PANEL_PAGE = "panel/panel.html";
 
 /** Messages from the panel to its tab's content script. */
-const FORWARDED = new Set([RPC.PANEL_READY, RPC.PANEL_CLOSE, RPC.PICKER_START, RPC.PICKER_REMOVE]);
+const FORWARDED = new Set([
+  RPC.PANEL_READY,
+  RPC.PANEL_CLOSE,
+  RPC.PICKER_START,
+  RPC.PICKER_DONE,
+  RPC.PICKER_CANCEL,
+  RPC.PICKER_REMOVE,
+  RPC.PICKER_HIGHLIGHT,
+  RPC.PICKER_REVEAL,
+  RPC.PICKER_CLEAR,
+]);
 
 /** True when `sender` is our panel page running in a (sub)frame of a tab. */
 export const isPanelSender = (sender, panelUrl) =>

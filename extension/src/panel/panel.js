@@ -6,10 +6,15 @@
 import { scopeMatches } from "../../../shared/modification.js";
 import { AGENT_PORT, RPC } from "../common/messages.js";
 import { createStoreClient } from "../common/storage.js";
+import { dataUrl, takeImages } from "./images.js";
 
 const LOGO_PATH = "../assets/logo.png";
 const SUGGESTIONS = ["Hide the distracting parts", "Make this page dark", "Make the text bigger"];
 const CONFIRM_DELETE_MS = 3000;
+const NOTICE_MS = 7000;
+const PICK_HINT = "Click an element on the page · Shift+click for several · Esc to cancel";
+/** What is sent when the user attached images but wrote nothing. */
+const IMAGE_ONLY_PROMPT = "Look at the attached image.";
 
 // ---- tiny DOM helpers ------------------------------------------------------------------------
 
@@ -22,6 +27,8 @@ const ICONS = {
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
   plus: "M12 5v14M5 12h14",
   copy: "M9 9h10v11H9zM5 15V4h10",
+  clip: "M20 11l-8.5 8.5a5 5 0 01-7-7L13 4a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4L14.5 7",
+  image: "M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 3-3 5 5M15.5 9.5h.01",
 };
 
 function icon(name) {
@@ -64,6 +71,9 @@ function createPanel({ store }) {
   let pageUrl = "";
   let tabId = null; // the tab this panel sits in; learned from the background
   let chips = []; // elements picked on the page: [{id, label}], owned by the content script
+  let picking = false; // the picker is running in the page
+  let attachments = []; // images for the next message: [{mimeType, data, name}]
+  let noticeTimer = 0;
   let pendingDelete = null;
 
   const sendToPage = (type, extra = {}) => chrome.runtime.sendMessage({ type, ...extra }).catch(() => {});
@@ -77,8 +87,9 @@ function createPanel({ store }) {
     // Keyboard shortcuts and the picker hand focus back here.
     window.addEventListener("focus", () => ui.chatView.hidden || ui.input.focus());
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") sendToPage(RPC.PANEL_CLOSE);
+      if (e.key === "Escape") sendToPage(picking ? RPC.PICKER_CANCEL : RPC.PANEL_CLOSE);
     });
+    listenForDrops();
     renderEmptyState();
     ui.input.focus();
     refreshStatus().then(() => sendToPage(RPC.PANEL_READY));
@@ -90,6 +101,8 @@ function createPanel({ store }) {
     if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || tabId == null || sender.tab?.id !== tabId) return;
     pageUrl = String(message.url ?? "");
     chips = Array.isArray(message.chips) ? message.chips : [];
+    picking = Boolean(message.picking);
+    renderPicking();
     renderChips();
     setMods(allMods);
     const opened = Boolean(message.open) && !open;
@@ -109,6 +122,7 @@ function createPanel({ store }) {
       placeholder: "What should change on this page?",
       "aria-label": "Describe a change",
       onInput: autosize,
+      onPaste: pasteIntoComposer,
       onKeydown: (e) => {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
@@ -116,14 +130,20 @@ function createPanel({ store }) {
         }
       },
     });
+    ui.attachNote = h("div", { class: "attach-note", hidden: true }, icon("clip"), h("span", {}));
     ui.chips = h("div", { class: "chips" });
-    ui.pickBtn = iconButton("pick", "Pick an element on the page", startPicking, { class: "icon-btn pick" });
+    ui.thumbs = h("div", { class: "thumbs" });
+    ui.notice = h("div", { class: "notice", role: "status", hidden: true });
+    ui.pickBtn = iconButton("pick", "Pick an element on the page", startPicking, { class: "icon-btn pick", "aria-pressed": "false" });
     ui.sendBtn = iconButton("send", "Send", submit, { class: "icon-btn send" });
     ui.stopBtn = iconButton("stop", "Stop", cancelRun, { class: "icon-btn stop", hidden: true });
     ui.composer = h(
       "div",
       { class: "composer" },
+      ui.attachNote,
       ui.chips,
+      ui.thumbs,
+      ui.notice,
       h("div", { class: "composer-row" }, ui.pickBtn, ui.input, ui.sendBtn, ui.stopBtn),
     );
     ui.chatView = h("div", { class: "view chat" }, ui.messages, ui.setup, ui.composer);
@@ -146,6 +166,19 @@ function createPanel({ store }) {
       iconButton("close", "Close (Esc)", () => sendToPage(RPC.PANEL_CLOSE)),
     );
 
+    // While the picker runs the frame shrinks to just this strip, so the page stays in view.
+    ui.pickDone = h("button", { type: "button", class: "pickbar-done", onClick: () => sendToPage(RPC.PICKER_DONE), hidden: true }, "Done");
+    ui.pickbar = h(
+      "div",
+      { class: "pickbar", role: "status", hidden: true },
+      iconButton("pick", "Stop picking", () => sendToPage(RPC.PICKER_CANCEL), { class: "icon-btn pick active", "aria-pressed": "true" }),
+      h("div", { class: "pickbar-text" }, h("strong", {}, "Pick elements"), h("span", {}, PICK_HINT)),
+      ui.pickDone,
+      h("button", { type: "button", class: "pickbar-cancel", onClick: () => sendToPage(RPC.PICKER_CANCEL) }, "Cancel"),
+    );
+
+    ui.drop = h("div", { class: "drop", hidden: true }, icon("image"), h("span", {}, "Drop images to attach them"));
+
     ui.panel = h(
       "section",
       {
@@ -153,10 +186,12 @@ function createPanel({ store }) {
         role: "dialog",
         "aria-label": "Perso XXL",
       },
+      ui.pickbar,
       ui.header,
       ui.tabs,
       ui.chatView,
       ui.pageView,
+      ui.drop,
     );
     return ui.panel;
   }
@@ -224,6 +259,22 @@ function createPanel({ store }) {
 
   const addBubble = (role, text) => addMessage(h("div", { class: `bubble ${role}` }, text));
 
+  /** The user's bubble keeps what was attached: numbered picked elements and image thumbnails. */
+  function addUserBubble(text, { picks, images }) {
+    const picked = picks.map(({ label }, i) => h("span", { class: "tag" }, h("span", { class: "num" }, String(i + 1)), label));
+    const pictures = images.map((image) => h("img", { class: "sent-thumb", src: dataUrl(image), alt: image.name || "Attached image" }));
+    addMessage(
+      h(
+        "div",
+        { class: "bubble user" },
+        text ? h("div", {}, text) : null,
+        picked.length || pictures.length
+          ? h("div", { class: "sent" }, picked.length ? h("div", { class: "tags" }, picked) : null, pictures.length ? h("div", { class: "sent-thumbs" }, pictures) : null)
+          : null,
+      ),
+    );
+  }
+
   function addActivity(label) {
     finishActivity();
     activity = addMessage(h("div", { class: "activity running" }, h("span", { class: "dot", "aria-hidden": "true" }), h("span", { class: "label" }, label)));
@@ -256,6 +307,8 @@ function createPanel({ store }) {
     ui.sendBtn.hidden = next;
     ui.stopBtn.hidden = !next;
     ui.input.disabled = next;
+    ui.pickBtn.disabled = next;
+    renderChips();
     if (!next) ui.input.focus();
   }
 
@@ -265,18 +318,21 @@ function createPanel({ store }) {
   }
 
   function submit() {
-    const text = ui.input.value.trim();
-    if (!text || running || configured === false) return;
+    const typed = ui.input.value.trim();
+    if ((!typed && !attachments.length) || running || configured === false) return;
+    const sent = { picks: chips.slice(), images: attachments };
     ui.input.value = "";
     autosize();
-    addBubble("user", text);
-    const hint = chips.length
-      ? `\n\n[The user picked ${chips.length} element(s) on the page with the picker. Call get_user_selection to see them.]`
+    attachments = [];
+    renderAttachments();
+    addUserBubble(typed, sent);
+    const hint = sent.picks.length
+      ? `\n\n[The user picked ${sent.picks.length} element(s) on the page with the picker. Call get_user_selection to see them.]`
       : "";
-    startRun(text + hint);
+    startRun((typed || IMAGE_ONLY_PROMPT) + hint, sent.images);
   }
 
-  function startRun(prompt) {
+  function startRun(prompt, images) {
     lastAssistantText = "";
     setRunning(true);
     const current = chrome.runtime.connect({ name: AGENT_PORT });
@@ -291,7 +347,7 @@ function createPanel({ store }) {
         addError("Lost the connection to Perso XXL. Please send your message again.");
       }
     });
-    current.postMessage({ type: "run", text: prompt });
+    current.postMessage({ type: "run", text: prompt, images: images.map(({ mimeType, data }) => ({ mimeType, data })) });
   }
 
   function onAgentEvent(event) {
@@ -310,7 +366,12 @@ function createPanel({ store }) {
       case "done":
         finishRun();
         if (event.cancelled) addMessage(h("div", { class: "note" }, "Stopped."));
-        else if (event.text && event.text !== lastAssistantText) addBubble("assistant", event.text);
+        else {
+          // The picked elements belonged to the message that has now been answered (the agent may have asked for
+          // them at any point during the run, so not earlier).
+          if (chips.length) sendToPage(RPC.PICKER_CLEAR);
+          if (event.text && event.text !== lastAssistantText) addBubble("assistant", event.text);
+        }
         break;
       case "error":
         finishRun();
@@ -338,20 +399,124 @@ function createPanel({ store }) {
     renderEmptyState();
   }
 
-  // ---- picked elements (the picker itself runs in the page)
+  // ---- picked elements (the picker itself runs in the page; the page draws a numbered mark over each one)
   const startPicking = () => sendToPage(RPC.PICKER_START);
 
+  function renderPicking() {
+    ui.panel.classList.toggle("picking", picking);
+    ui.pickbar.hidden = !picking;
+    ui.pickDone.hidden = !chips.length;
+    ui.pickBtn.classList.toggle("active", picking);
+    ui.pickBtn.setAttribute("aria-pressed", String(picking));
+  }
+
+  function chipNode({ id, label }, index) {
+    const locked = running; // sent with the message that is being answered
+    const point = (on) => sendToPage(RPC.PICKER_HIGHLIGHT, on ? { id } : {});
+    return h(
+      "span",
+      { class: `chip${locked ? " locked" : ""}`, onMouseenter: () => point(true), onMouseleave: () => point(false) },
+      h(
+        "button",
+        {
+          type: "button",
+          class: "chip-body",
+          title: "Show it on the page",
+          "aria-label": `Element ${index + 1}: ${label}. Show it on the page`,
+          onClick: () => sendToPage(RPC.PICKER_REVEAL, { id }),
+          onFocus: () => point(true),
+          onBlur: () => point(false),
+        },
+        h("span", { class: "num" }, String(index + 1)),
+        h("span", { class: "chip-label" }, label),
+      ),
+      locked ? null : h("button", { type: "button", class: "chip-x", "aria-label": `Remove element ${index + 1}`, onClick: () => sendToPage(RPC.PICKER_REMOVE, { id }) }, "×"),
+    );
+  }
+
   function renderChips() {
-    ui.chips.replaceChildren(
-      ...chips.map(({ id, label }) =>
+    ui.chips.replaceChildren(...chips.map(chipNode));
+    renderAttachNote();
+  }
+
+  function renderAttachNote() {
+    const any = chips.length > 0 || attachments.length > 0;
+    ui.attachNote.hidden = !any;
+    ui.attachNote.classList.toggle("sent", running);
+    ui.attachNote.lastChild.textContent = running ? "Sent with your message" : "Attached to your next message";
+  }
+
+  // ---- images (pasted or dropped)
+  function renderAttachments() {
+    ui.thumbs.replaceChildren(
+      ...attachments.map((image, index) =>
         h(
           "span",
-          { class: "chip" },
-          label,
-          h("button", { type: "button", "aria-label": `Remove ${label}`, onClick: () => sendToPage(RPC.PICKER_REMOVE, { id }) }, "×"),
+          { class: "thumb" },
+          h("img", { src: dataUrl(image), alt: image.name || `Image ${index + 1}` }),
+          h("button", { type: "button", "aria-label": `Remove image ${index + 1}`, title: "Remove", onClick: () => removeAttachment(image) }, "×"),
         ),
       ),
     );
+    renderAttachNote();
+  }
+
+  function removeAttachment(image) {
+    attachments = attachments.filter((a) => a !== image);
+    renderAttachments();
+  }
+
+  function showNotice(messages) {
+    clearTimeout(noticeTimer);
+    ui.notice.textContent = messages.join(" ");
+    ui.notice.hidden = messages.length === 0;
+    if (messages.length) noticeTimer = setTimeout(() => showNotice([]), NOTICE_MS);
+  }
+
+  async function attachFiles(files) {
+    if (running || !files.length) return;
+    const { images, errors } = await takeImages(files, attachments.length);
+    attachments = [...attachments, ...images];
+    renderAttachments();
+    showNotice(errors);
+  }
+
+  /** Images on the clipboard (a screenshot, "copy image") are attached; anything with text is pasted as text as usual. */
+  function pasteIntoComposer(event) {
+    const data = event.clipboardData;
+    const files = [...(data?.files ?? [])];
+    if (!files.length || data.getData("text/plain")) return;
+    event.preventDefault();
+    attachFiles(files);
+  }
+
+  function listenForDrops() {
+    const carriesFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+    let depth = 0;
+    const setDropping = (on) => {
+      ui.drop.hidden = !on;
+    };
+    document.addEventListener("dragenter", (e) => {
+      if (!carriesFiles(e)) return;
+      depth += 1;
+      setDropping(!running);
+    });
+    document.addEventListener("dragleave", (e) => {
+      if (!carriesFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) setDropping(false);
+    });
+    // Without preventDefault on dragover the browser would open the dropped file in this frame.
+    document.addEventListener("dragover", (e) => {
+      if (carriesFiles(e)) e.preventDefault();
+    });
+    document.addEventListener("drop", (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      setDropping(false);
+      attachFiles([...e.dataTransfer.files]);
+    });
   }
 
   // ---- "This page" list

@@ -1,6 +1,7 @@
 // Chooses the brain for one in-page chat message (own API key, or a local CLI through a bridge)
 // and streams panel events. Panel event kinds: text, tool, tool_result, done, error.
 
+import { imagesNote } from "../../../shared/images.js";
 import { PAIRING_WHERE, SERVE_COMMAND } from "../common/commands.js";
 import { hasDataConsent } from "../common/data-consent.js";
 import { API_PROVIDERS, LOCAL_PROVIDERS, isConfigured, isLocalProvider, resolveEndpoint } from "../common/providers.js";
@@ -14,13 +15,14 @@ const asConversation = (history, text) =>
 
 export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn = fetch, dataConsent = hasDataConsent }) {
   /** Drive a local CLI via a bridge; resolves with its final text. */
-  function runLocal({ agent, prompt, tabId, signal, emit }) {
+  function runLocal({ agent, prompt, tabId, images, signal, emit }) {
     return new Promise((resolve, reject) => {
       let lastText = "";
       const run = bridges.startAgentRun({
         agent,
         prompt,
         tabId,
+        images,
         onEvent(event) {
           if (event.kind === "text") {
             lastText = event.text;
@@ -63,10 +65,10 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
   }
 
   /**
-   * Handle one chat message from the panel in `tab` ({id, url}).
+   * Handle one chat message from the panel in `tab` ({id, url}), with `images` ([{mimeType, data}], already validated).
    * Never rejects; the outcome is the last event emitted (`done` or `error`).
    */
-  async function run({ tab, text, signal, emit }) {
+  async function run({ tab, text, images = [], signal, emit }) {
     const settings = await store.getSettings();
     if (!isConfigured(settings)) {
       return emit({ kind: "error", code: "not_configured", message: "Choose how Perso XXL should think in the settings first." });
@@ -79,7 +81,7 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
         // A bridge that started a moment ago may not be connected yet.
         if (!bridges.findAgent(agent)) await bridges.scan();
         if (!bridges.findAgent(agent)) return emit(missingBridgeEvent(agent));
-        reply = await runLocal({ agent, prompt: asConversation(past, text), tabId: tab.id, signal, emit });
+        reply = await runLocal({ agent, prompt: asConversation(past, text), tabId: tab.id, images, signal, emit });
       } else {
         if (!(await dataConsent())) {
           return emit({
@@ -93,6 +95,7 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
           endpoint: resolveEndpoint(settings),
           history: past,
           userText: text,
+          userImages: images,
           context: `The user is chatting from the Perso XXL panel on tab ${tab.id} (${host}). Page tools act on that tab by default.`,
           tabId: tab.id,
           // Page text can carry prompt injection: this chat may only ever touch the tab it was opened on.
@@ -102,7 +105,8 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
           signal,
         });
       }
-      await history.append(tab.id, text, reply);
+      // History is text only; images are remembered as a note.
+      await history.append(tab.id, [text, imagesNote(images.length)].filter(Boolean).join(" "), reply);
       emit({ kind: "done", text: reply });
     } catch (error) {
       if (error instanceof AgentAbort) emit({ kind: "done", text: "", cancelled: true });

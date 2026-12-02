@@ -21,6 +21,8 @@ import { attachStylesheet } from "./stylesheet.js";
 
 const OWNER_ATTR = "data-pxxl-owner";
 const OWNED = `[${OWNER_ATTR}]`;
+// Perso XXL's own interface (panel frame, overlay layer): rules never act on it.
+const OWN_UI = "[data-pxxl-ui]";
 const PREVIEW_ID = "preview";
 const SCAN_DELAY_MS = 150;
 
@@ -227,7 +229,7 @@ export function createEngine({ document, window }) {
     const { rule } = state;
     const targets = new Set();
     for (const candidate of document.querySelectorAll(rule.selector)) {
-      if (candidate.closest(OWNED) || !passesTextFilters(state, candidate)) continue;
+      if (candidate.closest(OWNED) || candidate.closest(OWN_UI) || !passesTextFilters(state, candidate)) continue;
       const target = rule.closest ? candidate.closest(rule.closest) : candidate;
       if (target) targets.add(target);
     }

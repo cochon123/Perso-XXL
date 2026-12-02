@@ -3,11 +3,12 @@
 // we never read or copy it. The CLI gets Perso XXL as its only tool provider.
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { IMAGE_TYPES, sanitizeImages } from "../shared/images.js";
 import { AGENT_INSTRUCTIONS } from "../shared/instructions.js";
 import { LOCAL_AGENTS, MSG } from "../shared/protocol.js";
 import { resolveCommand, runCommand } from "./executables.js";
@@ -49,7 +50,7 @@ export function agentEnv(agent, env = process.env) {
   return Object.fromEntries(Object.entries(env).filter(([key]) => allowed.some((pattern) => pattern.test(key))));
 }
 
-function buildPrompt(message, tabId) {
+export function buildPrompt(message, tabId) {
   const tab = Number.isInteger(tabId) ? `\n\nThe user is on browser tab ${tabId}; pass tabId to page tools.` : "";
   return `${message}${tab}\n\n${AGENT_INSTRUCTIONS}`;
 }
@@ -67,12 +68,28 @@ function mcpServerFor({ keyId, tabId }) {
   };
 }
 
+/** Images attached by the user go into the run's temp dir (for the CLIs that read files). Returns the file paths. */
+export function writeImages(dir, images) {
+  return images.map((image, index) => {
+    const file = join(dir, `attachment-${index + 1}.${IMAGE_TYPES[image.mimeType]}`);
+    writeFileSync(file, Buffer.from(image.data, "base64"), { mode: 0o600 });
+    return file;
+  });
+}
+
+// An invocation is `{args, parse, input(promptText)}`: the CLI's arguments, how to read its output lines and what
+// to write to its stdin.
+
 // Claude Code: no built-in tools (`--tools ""`), no hooks (the user's would otherwise run commands),
 // only this MCP server, and its tools are pre-approved so `-p` never blocks on a permission prompt.
-function claudeInvocation(mcp) {
+// `-p` takes images only as content blocks of a stream-json user message (`--input-format stream-json`); there
+// is no flag that attaches a file.
+function claudeInvocation(mcp, { images = [] } = {}) {
+  const streamInput = images.length > 0;
   return {
     args: [
       "-p",
+      ...(streamInput ? ["--input-format", "stream-json"] : []),
       "--output-format", "stream-json",
       "--verbose",
       "--no-session-persistence",
@@ -85,6 +102,19 @@ function claudeInvocation(mcp) {
       "--permission-mode", "dontAsk",
     ],
     parse: parseClaudeLine,
+    input: (text) =>
+      streamInput
+        ? `${JSON.stringify({
+            type: "user",
+            message: {
+              role: "user",
+              content: [
+                { type: "text", text },
+                ...images.map((image) => ({ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } })),
+              ],
+            },
+          })}\n`
+        : text,
   };
 }
 
@@ -99,7 +129,9 @@ const CODEX_DISABLED_FEATURES = [
   "computer_use", "remote_plugin", "hooks",
 ];
 
-function codexInvocation(mcp, cwd) {
+// Images are files in the run's temp dir, passed with `--image <file>`. The option takes several values, so each
+// one is followed by another option, never by the `-` that stands for the prompt on stdin.
+function codexInvocation(mcp, { cwd, imageFiles = [] }) {
   const server = `mcp_servers.${SERVER_NAME}`;
   const env = Object.entries(mcp.env).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(", ");
   return {
@@ -108,6 +140,7 @@ function codexInvocation(mcp, cwd) {
       "--json",
       "--skip-git-repo-check",
       "--ephemeral",
+      ...imageFiles.flatMap((file) => ["--image", file]),
       "--ignore-user-config",
       "--sandbox", "read-only",
       "--cd", cwd,
@@ -120,6 +153,7 @@ function codexInvocation(mcp, cwd) {
       "-",
     ],
     parse: parseCodexLine,
+    input: (text) => text,
   };
 }
 
@@ -156,7 +190,7 @@ function parseCodexLine(line, state) {
   return [];
 }
 
-const INVOCATIONS = { claude: claudeInvocation, codex: codexInvocation };
+export const INVOCATIONS = { claude: claudeInvocation, codex: codexInvocation };
 
 /** Handles agent_run / agent_cancel coming from extensions connected to `hub`. */
 export function attachLocalAgents(hub) {
@@ -172,11 +206,21 @@ export function attachLocalAgents(hub) {
     if (runs.has(id)) return fail("A run with this id is already in progress.");
     if (!LOCAL_AGENTS.includes(agent)) return fail(`Unknown agent "${agent}".`);
     if (typeof prompt !== "string" || !prompt.trim()) return fail("Empty prompt.");
+    const { images, error: imageError } = sanitizeImages(msg.images);
+    if (imageError) return fail(imageError);
     const resolved = resolveCommand(agent);
     if (!resolved) return fail(`"${agent}" was not found on PATH. Install it and sign in, then try again.`);
 
     const cwd = mkdtempSync(join(tmpdir(), "perso-xxl-agent-"));
-    const { args, parse } = INVOCATIONS[agent](mcpServerFor({ keyId: ext.keyId, tabId }), cwd);
+    let invocation;
+    try {
+      const imageFiles = agent === "codex" ? writeImages(cwd, images) : [];
+      invocation = INVOCATIONS[agent](mcpServerFor({ keyId: ext.keyId, tabId }), { cwd, images, imageFiles });
+    } catch (error) {
+      rmSync(cwd, { recursive: true, force: true });
+      return fail(`Could not prepare ${agent}: ${error.message}`);
+    }
+    const { args, parse, input } = invocation;
     const child = spawn(resolved.command, [...resolved.args, ...args], {
       cwd,
       env: agentEnv(agent),
@@ -205,7 +249,7 @@ export function attachLocalAgents(hub) {
     }, RUN_TIMEOUT_MS);
 
     child.stdin.on("error", () => {});
-    child.stdin.end(buildPrompt(prompt, tabId));
+    child.stdin.end(input(buildPrompt(prompt, tabId)));
     child.stderr.on("data", (chunk) => {
       stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
     });

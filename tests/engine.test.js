@@ -83,6 +83,17 @@ describe("css", () => {
   });
 });
 
+describe("Perso XXL's own interface", () => {
+  it("is never matched by a rule", () => {
+    document.body.insertAdjacentHTML("beforeend", `<pxxl-overlay data-pxxl-ui id="ours"></pxxl-overlay><div data-pxxl-ui><b id="inner">x</b></div>`);
+    engine.setModifications([mod({ rules: [{ action: "hide", selector: "pxxl-overlay, #inner, [data-pxxl-ui], #foot" }] })]);
+    expect(document.getElementById("foot").style.display).toBe("none");
+    expect(document.getElementById("ours").style.display).toBe("");
+    expect(document.getElementById("inner").style.display).toBe("");
+    expect(document.querySelector("div[data-pxxl-ui]").style.display).toBe("");
+  });
+});
+
 describe("rule actions are applied and fully reverted", () => {
   const cases = {
     hide: { action: "hide", selector: ".card", containing: "quiet" },

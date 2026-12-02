@@ -16,6 +16,9 @@ describe("panel relay (background)", () => {
   it("forwards panel requests to the top frame of the sender's own tab, keeping only type and id", () => {
     const { tabs, relay } = newRelay();
     expect(relay.handle({ type: RPC.PICKER_REMOVE, id: 4, evil: "x" }, panelSender)).toBe(true);
+    for (const type of [RPC.PICKER_DONE, RPC.PICKER_CANCEL, RPC.PICKER_HIGHLIGHT, RPC.PICKER_REVEAL, RPC.PICKER_CLEAR]) {
+      expect(relay.handle({ type, id: 2 }, panelSender)).toBe(true);
+    }
     expect(tabs.sendMessage).toHaveBeenCalledWith(7, { type: RPC.PICKER_REMOVE, id: 4 }, { frameId: 0 });
     relay.handle({ type: RPC.PICKER_REMOVE, id: "<script>" }, panelSender);
     expect(tabs.sendMessage).toHaveBeenLastCalledWith(7, { type: RPC.PICKER_REMOVE }, { frameId: 0 });
@@ -76,11 +79,12 @@ describe("panel host (content script)", () => {
     sent = [];
     runtime = { getURL: (path) => `about:blank#${path}`, sendMessage: vi.fn(async (m) => void sent.push(m)) };
     document.body.innerHTML = `<p id="a">Hello</p><p id="b">World</p>`;
-    host = createPanelHost({ runtime });
+    host = createPanelHost({ runtime, overlayMode: "open" });
   });
 
   afterEach(() => {
-    document.querySelectorAll("pxxl-ui").forEach((n) => n.remove());
+    host.handle({ type: RPC.PICKER_CLEAR });
+    document.querySelectorAll("pxxl-ui, pxxl-overlay").forEach((n) => n.remove());
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
@@ -97,7 +101,7 @@ describe("panel host (content script)", () => {
     expect(requested).toBe("closed");
     expect(frame().getAttribute("src")).toBe("about:blank#panel/panel.html");
     expect(roots[0].root.querySelector("input, textarea")).toBeNull();
-    expect(state()).toMatchObject({ open: true, url: location.href, chips: [] });
+    expect(state()).toMatchObject({ open: true, url: location.href, picking: false, chips: [] });
   });
 
   it("hides on close requests and toggles", () => {
@@ -119,29 +123,140 @@ describe("panel host (content script)", () => {
     expect(host.handle({ type: "pxxl:unknown" })).toBe(false);
   });
 
-  it("runs the picker for the panel and reports picked elements as chips", () => {
+  const click = (id, init = {}) => document.getElementById(id).dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, ...init }));
+  const marksRoot = () => document.querySelector("pxxl-overlay")?.shadowRoot;
+  const badges = () => [...(marksRoot()?.querySelectorAll(".badge") ?? [])].map((b) => b.textContent);
+  const box = () => roots[0].root.querySelector(".box");
+
+  it("runs the picker for the panel, shrinking the frame while it runs, and reports picked elements as chips", () => {
     host.handle({ type: RPC.PICKER_START }); // closed panel: ignored
-    expect(document.querySelector("[data-pxxl-ui]:not(pxxl-ui)")).toBeNull();
+    expect(document.querySelector("pxxl-overlay")).toBeNull();
     host.handle({ type: RPC.TOGGLE_PANEL });
     host.handle({ type: RPC.PICKER_START });
-    expect(roots[0].root.querySelector(".box").style.visibility).toBe("hidden");
-    document.getElementById("a").dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
-    expect(roots[0].root.querySelector(".box").style.visibility).toBe("");
-    expect(state().chips).toEqual([{ id: 1, label: "p “Hello”" }]);
+    expect(box().hasAttribute("data-picking")).toBe(true);
+    expect(state().picking).toBe(true);
+    click("a");
+    expect(box().hasAttribute("data-picking")).toBe(false);
+    expect(state()).toMatchObject({ picking: false, chips: [{ id: 1, label: "p “Hello”" }] });
     expect(host.pickedElements()).toEqual([document.getElementById("a")]);
+    expect(badges()).toEqual(["1"]); // the mark stays after picking ends
 
     host.handle({ type: RPC.PICKER_REMOVE, id: 1 });
     expect(state().chips).toEqual([]);
     expect(host.pickedElements()).toEqual([]);
+    expect(marksRoot()).toBeUndefined(); // overlay gone with its last node
   });
 
-  it("forgets picked elements that left the page and tells the panel", () => {
+  it("numbers marks in chip order, toggles with shift+click and renumbers after a removal", () => {
     host.handle({ type: RPC.TOGGLE_PANEL });
     host.handle({ type: RPC.PICKER_START });
-    document.getElementById("b").dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
+    click("a", { shiftKey: true });
+    click("b", { shiftKey: true });
+    expect(state().picking).toBe(true);
+    expect(badges()).toEqual(["1", "2"]);
+    click("a", { shiftKey: true }); // already picked: taken back out
+    expect(state().chips.map((c) => c.id)).toEqual([2]);
+    expect(badges()).toEqual(["1"]);
+    click("a"); // plain click picks and ends
+    expect(state().chips.map((c) => c.id)).toEqual([2, 3]);
+    expect(badges()).toEqual(["1", "2"]);
+    expect(state().picking).toBe(false);
+  });
+
+  it("does not pick the same element twice", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("a");
+    host.handle({ type: RPC.PICKER_START });
+    click("a");
+    expect(state().chips).toHaveLength(1);
+  });
+
+  it("cancel takes back what this round picked, done keeps it", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("a");
+    host.handle({ type: RPC.PICKER_START });
+    click("b", { shiftKey: true });
+    host.handle({ type: RPC.PICKER_CANCEL });
+    expect(state()).toMatchObject({ picking: false, chips: [{ id: 1 }] });
+    host.handle({ type: RPC.PICKER_START });
+    click("b", { shiftKey: true });
+    host.handle({ type: RPC.PICKER_DONE });
+    expect(state().chips.map((c) => c.id)).toEqual([1, 3]);
+    host.handle({ type: RPC.PICKER_CANCEL }); // not picking: nothing to take back
+    expect(state().chips).toHaveLength(2);
+  });
+
+  it("escape in the page cancels the round", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("a", { shiftKey: true });
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(state()).toMatchObject({ picking: false, chips: [] });
+    expect(box().hasAttribute("data-picking")).toBe(false);
+  });
+
+  it("emphasizes a mark for a chip, and clears the selection when asked", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("a");
+    const outline = () => marksRoot().querySelector(".outline");
+    host.handle({ type: RPC.PICKER_HIGHLIGHT, id: 1 });
+    expect(outline().classList.contains("hot")).toBe(true);
+    host.handle({ type: RPC.PICKER_HIGHLIGHT });
+    expect(outline().classList.contains("hot")).toBe(false);
+    const scrollIntoView = vi.fn();
+    document.getElementById("a").scrollIntoView = scrollIntoView;
+    host.handle({ type: RPC.PICKER_REVEAL, id: 1 });
+    expect(scrollIntoView).toHaveBeenCalled();
+    host.handle({ type: RPC.PICKER_CLEAR });
+    expect(state().chips).toEqual([]);
+    expect(marksRoot()).toBeUndefined();
+  });
+
+  it("hides the marks with the panel and brings them back", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    // happy-dom lays nothing out; give the element a box so its mark has somewhere to be.
+    document.getElementById("a").getBoundingClientRect = () => ({ left: 40, top: 60, right: 140, bottom: 90, width: 100, height: 30 });
+    host.handle({ type: RPC.PICKER_START });
+    click("a");
+    const outline = () => marksRoot().querySelector(".outline");
+    expect(outline().style).toMatchObject({ left: "40px", top: "60px", width: "100px", height: "30px" });
+    host.handle({ type: RPC.PANEL_CLOSE });
+    expect(outline().style.display).toBe("none");
+    expect(host.pickedElements()).toHaveLength(1); // the selection itself stays
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    expect(outline().style.display).not.toBe("none");
+  });
+
+  it("leaves no overlay in what the page can query, and rules never match it", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("a");
+    expect(document.querySelectorAll("div, [class]")).toHaveLength(0);
+    expect(document.querySelector("pxxl-overlay").hasAttribute("data-pxxl-ui")).toBe(true);
+  });
+
+  it("forgets picked elements that left the page, drops their marks and tells the panel", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("b");
     document.getElementById("b").remove();
     expect(host.pickedElements()).toEqual([]);
     expect(state().chips).toEqual([]);
+    expect(marksRoot()).toBeUndefined();
+  });
+
+  it("drops a mark when its element leaves, even if nobody asks for the selection", () => {
+    vi.useFakeTimers();
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("b");
+    document.getElementById("b").remove();
+    vi.advanceTimersByTime(500);
+    expect(state().chips).toEqual([]);
+    expect(marksRoot()).toBeUndefined();
   });
 
   it("throws away a frame the page navigated elsewhere", () => {
