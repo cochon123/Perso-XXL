@@ -167,7 +167,7 @@ describe("mcp over stdio", () => {
     expect(init.result.instructions).toContain("Perso XXL");
 
     const unknownVersion = await request("initialize", { protocolVersion: "1999-01-01" });
-    expect(unknownVersion.result.protocolVersion).toBe("2025-06-18");
+    expect(unknownVersion.result.protocolVersion).toBe("2025-11-25");
 
     expect((await request("ping")).result).toEqual({});
     const list = await request("tools/list");

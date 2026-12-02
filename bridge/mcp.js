@@ -6,7 +6,7 @@ import { AGENT_INSTRUCTIONS } from "../shared/instructions.js";
 import { TOOLS_BY_NAME, errorResult, toMcpTools } from "../shared/tools.js";
 import { BRIDGE_VERSION } from "./hub.js";
 
-const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
@@ -18,7 +18,11 @@ const INVALID_PARAMS = -32602;
  * `callTool(name, args)` must resolve to an MCP tool result or throw.
  */
 export function serveMcp({ callTool, input = process.stdin, output = process.stdout }) {
-  const write = (msg) => output.write(JSON.stringify(msg) + "\n");
+  // The client may exit mid-reply (EPIPE); input closing then ends the session, so just drop the write.
+  output.on?.("error", () => {});
+  const write = (msg) => {
+    if (!output.destroyed) output.write(JSON.stringify(msg) + "\n");
+  };
   const reply = (id, result) => write({ jsonrpc: "2.0", id, result });
   const fail = (id, code, message) => write({ jsonrpc: "2.0", id, error: { code, message } });
 
