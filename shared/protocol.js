@@ -13,6 +13,8 @@ export const PING_INTERVAL_MS = 20_000;
 export const EXTENSION_WAIT_MS = 40_000;
 /** How long a bridge waits for one tool call result. */
 export const CALL_TIMEOUT_MS = 60_000;
+/** How long a bridge keeps a connection that has not completed the pairing handshake. */
+export const AUTH_TIMEOUT_MS = 5_000;
 
 export const ALLOWED_ORIGIN_PREFIXES = ["chrome-extension://", "moz-extension://"];
 
@@ -22,6 +24,8 @@ export function isAllowedOrigin(origin) {
 
 export const MSG = Object.freeze({
   HELLO: "hello",
+  UNPAIRED: "unpaired",
+  AUTH: "auth",
   CALL: "call",
   RESULT: "result",
   PING: "ping",

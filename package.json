@@ -16,8 +16,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "node scripts/build.mjs",
-    "build:zip": "node scripts/build.mjs --zip",
+    "bundle": "node scripts/build.mjs",
+    "bundle:zip": "node scripts/build.mjs --zip",
     "test": "vitest run",
     "bridge": "node bridge/cli.js",
     "e2e": "node tests/e2e/run.mjs",

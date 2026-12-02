@@ -4,7 +4,7 @@
 import { scopeMatches, validateModification } from "../../../shared/modification.js";
 import { errorResult, textResult, untrusted } from "../../../shared/tools.js";
 import { RPC } from "../common/messages.js";
-import { createStore, formatErrors } from "../common/storage.js";
+import { createStoreClient, formatErrors } from "../common/storage.js";
 import { createEngine } from "./engine.js";
 import { createPanel } from "./panel.js";
 import { describeReport } from "./report-text.js";
@@ -19,7 +19,7 @@ if (!globalThis.__persoXxl) {
 }
 
 function start() {
-  const store = createStore();
+  const store = createStoreClient();
   const engine = createEngine({ document, window });
   const domReady =
     document.readyState === "loading"
@@ -31,6 +31,9 @@ function start() {
   store.watch((mods) => engine.setModifications(mods), { host: hostname });
 
   const panel = createPanel({ store });
+
+  // A preview belongs to the page it was made on; a page restored from the back/forward cache must not keep it.
+  window.addEventListener("pagehide", () => engine.setPreview(null));
 
   watchUrlChanges(() => {
     engine.refresh();

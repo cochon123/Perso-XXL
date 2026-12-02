@@ -3,13 +3,15 @@
 // we never read or copy it. The CLI gets Perso XXL as its only tool provider.
 
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { AGENT_INSTRUCTIONS } from "../shared/instructions.js";
 import { LOCAL_AGENTS, MSG } from "../shared/protocol.js";
+import { resolveCommand, runCommand } from "./executables.js";
+import { pairingFilePath } from "./pairing.js";
 
 const RUN_TIMEOUT_MS = 5 * 60_000;
 const KILL_GRACE_MS = 3_000;
@@ -18,29 +20,33 @@ const STDERR_TAIL_CHARS = 2_000;
 const SERVER_NAME = "perso-xxl";
 const CLI_PATH = fileURLToPath(new URL("./cli.js", import.meta.url));
 
-export function findOnPath(name, env = process.env) {
-  const exts = process.platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD").split(";") : [""];
-  for (const dir of (env.PATH ?? "").split(delimiter)) {
-    for (const ext of exts) {
-      const candidate = join(dir, name + ext);
-      try {
-        accessSync(candidate, constants.X_OK);
-        return candidate;
-      } catch {}
-    }
-  }
-  return null;
-}
-
-export function detectAgents() {
-  return LOCAL_AGENTS.filter((name) => findOnPath(name));
-}
+export const detectAgents = () => LOCAL_AGENTS.filter((name) => resolveCommand(name));
 
 export function agentVersion(name) {
-  const bin = findOnPath(name);
-  if (!bin) return null;
-  const out = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 10_000 });
+  const resolved = resolveCommand(name);
+  if (!resolved) return null;
+  const out = runCommand(resolved, ["--version"], { timeout: 10_000 });
   return out.status === 0 ? out.stdout.trim().split("\n")[0] : "unknown version";
+}
+
+// What a CLI run keeps from our environment: enough to find itself, log in (config dirs, API keys,
+// cloud credentials), reach the network and show text. Everything else is dropped.
+const COMMON_ENV = [
+  /^(PATH|Path|PATHEXT|HOME|USER|USERNAME|LOGNAME|SHELL|LANG|LANGUAGE|TERM|TMPDIR|TEMP|TMP|TZ)$/,
+  /^LC_/,
+  /^XDG_/,
+  /^(APPDATA|LOCALAPPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|SystemRoot|SYSTEMROOT|ComSpec|COMSPEC|WINDIR|ProgramData|ProgramFiles)$/,
+  /^(HTTPS?_PROXY|ALL_PROXY|NO_PROXY)$/i,
+  /^(SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE)$/,
+];
+const AGENT_ENV = {
+  claude: [/^ANTHROPIC_/, /^CLAUDE_CONFIG_/, /^CLAUDE_CODE_(OAUTH|USE_)/, /^AWS_/, /^GOOGLE_/, /^VERTEX_/, /^CLOUD_ML_/],
+  codex: [/^CODEX_(HOME|SQLITE_HOME)$/, /^OPENAI_/, /^AZURE_/],
+};
+
+export function agentEnv(agent, env = process.env) {
+  const allowed = [...COMMON_ENV, ...AGENT_ENV[agent]];
+  return Object.fromEntries(Object.entries(env).filter(([key]) => allowed.some((pattern) => pattern.test(key))));
 }
 
 function buildPrompt(message, tabId) {
@@ -48,14 +54,22 @@ function buildPrompt(message, tabId) {
   return `${message}${tab}\n\n${AGENT_INSTRUCTIONS}`;
 }
 
-// The agent's only MCP server: a child `perso-xxl mcp` bridge.
-const MCP_COMMAND = process.execPath;
-const MCP_ARGS = [CLI_PATH, "mcp"];
+/**
+ * The agent's only MCP server: a child `perso-xxl mcp` bridge that talks to the browser the run came
+ * from (`--pin-key`) and only to the tab the chat is on (`--lock-tab`).
+ */
+function mcpServerFor({ keyId, tabId }) {
+  return {
+    command: process.execPath,
+    args: [CLI_PATH, "mcp", "--pin-key", keyId, ...(Number.isInteger(tabId) ? ["--lock-tab", String(tabId)] : [])],
+    // Agents pass only a few variables on to MCP servers: say where the pairing secrets are.
+    env: { PERSO_XXL_PAIRING_FILE: pairingFilePath(), ...(process.env.PERSO_XXL_PORTS && { PERSO_XXL_PORTS: process.env.PERSO_XXL_PORTS }) },
+  };
+}
 
-// Claude Code: no built-in tools (`--tools ""`), only this MCP server, and its tools
-// are pre-approved so `-p` never blocks on a permission prompt.
-function claudeInvocation() {
-  const config = { mcpServers: { [SERVER_NAME]: { command: MCP_COMMAND, args: MCP_ARGS } } };
+// Claude Code: no built-in tools (`--tools ""`), no hooks (the user's would otherwise run commands),
+// only this MCP server, and its tools are pre-approved so `-p` never blocks on a permission prompt.
+function claudeInvocation(mcp) {
   return {
     args: [
       "-p",
@@ -64,7 +78,8 @@ function claudeInvocation() {
       "--no-session-persistence",
       "--disable-slash-commands",
       "--tools", "",
-      "--mcp-config", JSON.stringify(config),
+      "--settings", JSON.stringify({ disableAllHooks: true }),
+      "--mcp-config", JSON.stringify({ mcpServers: { [SERVER_NAME]: mcp } }),
       "--strict-mcp-config",
       "--allowedTools", `mcp__${SERVER_NAME}__*`,
       "--permission-mode", "dontAsk",
@@ -73,10 +88,20 @@ function claudeInvocation() {
   };
 }
 
-// Codex: ignore the user's config.toml (so none of their other MCP servers load; auth
-// still comes from CODEX_HOME), read-only sandbox, Perso XXL as the only MCP server.
-function codexInvocation(cwd) {
+// Codex has no "no tools" switch, so each tool family that could touch the computer or the network is
+// disabled by name (checked against codex-cli 0.172: `exec_command`, `write_stdin`, web search,
+// connectors/apps and the rest are gone). Code mode stays on because Codex calls MCP tools through it;
+// its JavaScript runtime has no filesystem or process access. `--ignore-user-config` drops the user's other
+// MCP servers and hooks (auth still comes from CODEX_HOME); the read-only sandbox stays as a second layer.
+const CODEX_DISABLED_FEATURES = [
+  "shell_tool", "unified_exec", "apps", "plugins", "multi_agent", "goals", "image_generation",
+  "view_image", "sleep_tool", "skill_search", "tool_suggest", "browser_use", "browser_use_external",
+  "computer_use", "remote_plugin", "hooks",
+];
+
+function codexInvocation(mcp, cwd) {
   const server = `mcp_servers.${SERVER_NAME}`;
+  const env = Object.entries(mcp.env).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(", ");
   return {
     args: [
       "exec",
@@ -86,8 +111,11 @@ function codexInvocation(cwd) {
       "--ignore-user-config",
       "--sandbox", "read-only",
       "--cd", cwd,
-      "-c", `${server}.command=${JSON.stringify(MCP_COMMAND)}`,
-      "-c", `${server}.args=${JSON.stringify(MCP_ARGS)}`,
+      ...CODEX_DISABLED_FEATURES.flatMap((feature) => ["--disable", feature]),
+      "-c", 'web_search="disabled"',
+      "-c", `${server}.command=${JSON.stringify(mcp.command)}`,
+      "-c", `${server}.args=${JSON.stringify(mcp.args)}`,
+      "-c", `${server}.env={${env}}`,
       "-c", `${server}.default_tools_approval_mode="approve"`,
       "-",
     ],
@@ -144,12 +172,17 @@ export function attachLocalAgents(hub) {
     if (runs.has(id)) return fail("A run with this id is already in progress.");
     if (!LOCAL_AGENTS.includes(agent)) return fail(`Unknown agent "${agent}".`);
     if (typeof prompt !== "string" || !prompt.trim()) return fail("Empty prompt.");
-    const bin = findOnPath(agent);
-    if (!bin) return fail(`"${agent}" was not found on PATH. Install it and sign in, then try again.`);
+    const resolved = resolveCommand(agent);
+    if (!resolved) return fail(`"${agent}" was not found on PATH. Install it and sign in, then try again.`);
 
     const cwd = mkdtempSync(join(tmpdir(), "perso-xxl-agent-"));
-    const { args, parse } = INVOCATIONS[agent](cwd);
-    const child = spawn(bin, args, { cwd, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
+    const { args, parse } = INVOCATIONS[agent](mcpServerFor({ keyId: ext.keyId, tabId }), cwd);
+    const child = spawn(resolved.command, [...resolved.args, ...args], {
+      cwd,
+      env: agentEnv(agent),
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     const run = { child, ext, cancelled: false };
     runs.set(id, run);
 

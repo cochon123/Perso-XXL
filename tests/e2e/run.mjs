@@ -93,8 +93,8 @@ async function startFixture() {
 
 // ------------------------------------------------------------------ MCP client over the bridge's stdio
 
-function startBridge(command = "mcp") {
-  const child = spawn(process.execPath, [BRIDGE, command], { cwd: ROOT, stdio: ["pipe", "pipe", "pipe"] });
+function startBridge(command, env) {
+  const child = spawn(process.execPath, [BRIDGE, command], { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   const logs = [];
   let nextId = 1;
@@ -247,15 +247,47 @@ async function jsonList(port) {
   return (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
 }
 
-async function openPage(port, url) {
+/** CDP session on Perso XXL's service worker (Chromium also ships its own extensions with workers). */
+async function connectToWorker(port) {
+  for (const target of (await jsonList(port)).filter((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://"))) {
+    const cdp = new Cdp(target.webSocketDebuggerUrl);
+    if ((await cdp.eval("chrome.runtime.getManifest().name")) === "Perso XXL") return cdp;
+    cdp.close();
+  }
+  throw new Error("extension service worker not found");
+}
+
+async function attachToPage(port, matches) {
+  const target = await waitFor(async () => (await jsonList(port)).find((t) => t.type === "page" && matches(t)), 15_000);
+  const cdp = new Cdp(target.webSocketDebuggerUrl);
+  await cdp.send("Page.enable");
+  await waitFor(() => cdp.eval("document.readyState === 'complete'"), 15_000);
+  return cdp;
+}
+
+async function openTab(port, url) {
   const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
   const browser = new Cdp(version.webSocketDebuggerUrl);
   const { targetId } = await browser.send("Target.createTarget", { url });
   browser.close();
-  const page = await waitFor(async () => (await jsonList(port)).find((t) => t.type === "page" && t.id === targetId), 15_000);
-  const cdp = new Cdp(page.webSocketDebuggerUrl);
-  await cdp.send("Page.enable");
-  await waitFor(() => cdp.eval("document.readyState === 'complete' && !!document.querySelector('.video-card')"), 15_000);
+  return attachToPage(port, (t) => t.id === targetId);
+}
+
+/** The extension's own pages cannot be opened from outside, so ask the service worker to. */
+async function openExtensionPage(port, path) {
+  const worker = await connectToWorker(port);
+  let url;
+  try {
+    url = await worker.eval(`(async () => { const url = chrome.runtime.getURL(${JSON.stringify(path)}); await chrome.tabs.create({ url }); return url; })()`);
+  } finally {
+    worker.close();
+  }
+  return attachToPage(port, (t) => t.url === url);
+}
+
+async function openPage(port, url) {
+  const cdp = await openTab(port, url);
+  await waitFor(() => cdp.eval("!!document.querySelector('.video-card')"), 15_000);
   return cdp;
 }
 
@@ -268,9 +300,7 @@ async function reloadPage(cdp) {
 
 /** Clears saved modifications via the extension's service worker (test reset). */
 async function resetExtensionStorage(port) {
-  const sw = (await jsonList(port)).find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://"));
-  if (!sw) throw new Error("extension service worker not found");
-  const cdp = new Cdp(sw.webSocketDebuggerUrl);
+  const cdp = await connectToWorker(port);
   try {
     await cdp.eval("chrome.storage.local.set({ modifications: {} }).then(() => true)");
   } finally {
@@ -279,8 +309,7 @@ async function resetExtensionStorage(port) {
 }
 
 async function savedModifications(port) {
-  const sw = (await jsonList(port)).find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://"));
-  const cdp = new Cdp(sw.webSocketDebuggerUrl);
+  const cdp = await connectToWorker(port);
   try {
     return JSON.parse(await cdp.eval("chrome.storage.local.get('modifications').then(r => JSON.stringify(r.modifications ?? {}))"));
   } finally {
@@ -336,9 +365,9 @@ async function findTranscript(sessionId) {
   return null;
 }
 
-async function runClaudeAgent(pageUrl) {
+async function runClaudeAgent(pageUrl, bridgeEnv) {
   const cwd = await mkdtemp(join(tmpdir(), "pxxl-e2e-agent-"));
-  const mcpConfig = JSON.stringify({ mcpServers: { "perso-xxl": { command: process.execPath, args: [BRIDGE, "mcp"] } } });
+  const mcpConfig = JSON.stringify({ mcpServers: { "perso-xxl": { command: process.execPath, args: [BRIDGE, "mcp"], env: bridgeEnv } } });
   const args = [
     "-p", AGENT_PROMPT,
     "--model", "claude-haiku-5-5",
@@ -392,8 +421,8 @@ async function runClaudeAgent(pageUrl) {
 
 async function main() {
   if (!argv.has("--skip-build")) {
-    await check("build extension (npm run build)", async () => {
-      execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "pipe" });
+    await check("bundle extension (npm run bundle)", async () => {
+      execFileSync("npm", ["run", "bundle"], { cwd: ROOT, stdio: "pipe" });
       expect(existsSync(join(EXT_DIR, "manifest.json")), "dist/chrome/manifest.json missing after build");
       return `dist/chrome ready`;
     });
@@ -402,9 +431,13 @@ async function main() {
   expect(existsSync(join(EXT_DIR, "manifest.json")), `extension not built at ${EXT_DIR}`);
 
   const { server, url: PAGE_URL } = await startFixture();
-  let bridge = startBridge("mcp");
+  // Pairing secrets go to a throwaway config dir, so the user's real ~/.config/perso-xxl is never touched.
+  const configDir = await mkdtemp(join(tmpdir(), "pxxl-e2e-config-"));
+  const bridgeEnv = { XDG_CONFIG_HOME: configDir };
+  let bridge = startBridge("mcp", bridgeEnv);
   let chrome = null;
   let page = null;
+  let options = null;
   const profileDir = await mkdtemp(join(tmpdir(), "pxxl-e2e-profile-"));
   let port = null;
   let bridgeHasListened = false;
@@ -417,14 +450,40 @@ async function main() {
     chrome = launched.child;
     port = launched.port;
 
-    await check("1. extension background connects to the bridge", async () => {
-      await waitFor(() => bridge.logs.some((l) => /extension connected/.test(l)), 60_000, 200);
-      const line = bridge.logs.find((l) => /extension connected/.test(l));
-      return `${line.replace("[perso-xxl] ", "")}; ${((Date.now() - launched.started) / 1000).toFixed(1)} s after browser launch`;
+    await check("1. an unpaired extension is refused by the bridge", async () => {
+      await waitFor(() => bridge.logs.some((l) => /not paired/.test(l)), 60_000, 200);
+      expect(!bridge.logs.some((l) => /extension connected/.test(l)), "bridge accepted an unpaired extension");
+      return "bridge answered unpaired";
     });
 
-    await check("1b. fixture page opens in the browser", async () => {
-      page = await openPage(port, PAGE_URL);
+    let pairingCode = null;
+    await check("1a. settings page shows the pairing command", async () => {
+      options = await openExtensionPage(port, "options/options.html");
+      const command = await waitFor(() => options.eval("document.querySelector('#setup-command')?.textContent"), 10_000, 200);
+      const m = /^npx -y github:cochon123\/Perso-XXL setup --pair (pxxl_[0-9a-f]{64})$/.exec(command);
+      expect(m, `unexpected pairing command: ${command}`);
+      pairingCode = m[1];
+      await waitFor(() => options.eval("/isn't paired/.test(document.querySelector('#bridge-pill').textContent)"), 15_000, 200).catch(async () => {
+        throw new Error(`settings page status before pairing: ${await options.eval("document.querySelector('#bridge-pill').textContent")}`);
+      });
+      return "setup --pair pxxl_...; status says the helper is not paired";
+    });
+
+    await check("1b. `perso-xxl pair <code>` stores the secret in a user-only file", async () => {
+      const out = execFileSync(process.execPath, [BRIDGE, "pair", pairingCode], { cwd: ROOT, env: { ...process.env, ...bridgeEnv }, encoding: "utf8" });
+      expect(/Paired with/.test(out), `unexpected output: ${out}`);
+      return out.split("\n")[0];
+    });
+
+    await check("1c. extension connects to the bridge (mutual authentication) and the settings page says so", async () => {
+      await waitFor(() => bridge.logs.some((l) => /extension connected/.test(l)), 30_000, 200);
+      const line = bridge.logs.find((l) => /extension connected/.test(l));
+      const pill = await waitFor(() => options.eval("document.querySelector('#bridge-pill').textContent").then((t) => /^Connected/.test(t) && t), 15_000, 200);
+      return `${line.replace("[perso-xxl] ", "")}; ${((Date.now() - launched.started) / 1000).toFixed(1)} s after browser launch; settings: "${pill}"`;
+    });
+
+    page = await openPage(port, PAGE_URL);
+    await check("1d. fixture page is ready in the browser", async () => {
       const s = await pageState(page);
       expect(s.cards.length === 32, `expected 32 video cards, found ${s.cards.length}`);
       expect(shelfVisible(s), `shelf not visible at start (${describe(s)})`);
@@ -579,7 +638,7 @@ async function main() {
 
         let result = null;
         await check(`${label}: claude -p (haiku) completes`, async () => {
-          result = await runClaudeAgent(PAGE_URL);
+          result = await runClaudeAgent(PAGE_URL, bridgeEnv);
           const p = result.parsed;
           if (!p) throw new Error(`no JSON output (exit ${result.exitCode}). stdout: ${result.stdoutHead} stderr: ${result.stderrTail}`);
           expect(!p.is_error, `claude reported error: ${p.result}`);
@@ -621,6 +680,7 @@ async function main() {
   } finally {
     bridge?.close();
     page?.close();
+    options?.close();
     if (chrome) {
       chrome.kill("SIGTERM");
       await sleep(500);
@@ -628,6 +688,7 @@ async function main() {
     }
     await new Promise((resolve) => server.close(resolve));
     await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    await rm(configDir, { recursive: true, force: true }).catch(() => {});
     if (!bridgeHasListened) log("NOTE the test bridge never started listening");
   }
 

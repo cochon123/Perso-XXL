@@ -325,3 +325,191 @@ describe("preview", () => {
     expect(engine.report().map((r) => r.id)).toEqual(["saved", "preview"]);
   });
 });
+
+describe("preview lifetime", () => {
+  it("is dropped by refresh (SPA navigation) while saved modifications stay", () => {
+    engine.setModifications([mod({ rules: [{ action: "hide", selector: "aside" }] })]);
+    engine.setPreview(mod({ id: undefined, css: ".card{color:red}" }));
+    engine.refresh();
+    expect(document.querySelector("style[data-pxxl=preview]")).toBeNull();
+    expect(engine.report("preview")).toBeNull();
+    expect(document.getElementById("side").style.display).toBe("none");
+  });
+
+  it("is replaced by nothing when the replacement is rejected", () => {
+    engine.setPreview(mod({ rules: [{ action: "hide", selector: "#foot" }] }));
+    expect(document.getElementById("foot").style.display).toBe("none");
+    engine.setPreview({ title: "bad", scope: { host: "example.com" }, css: "@import 'x';" });
+    expect(document.getElementById("foot").style.display).toBe("");
+  });
+});
+
+describe("setText / setAttribute safety", () => {
+  const risky = () => {
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      `<script id="s">1</script><style id="st">a{}</style><input id="in" value="v"><textarea id="ta">t</textarea>
+       <object id="fr"></object><div id="plain">p</div><link id="ln" rel="stylesheet">
+       <svg id="svg"><foreignObject id="fo"><p id="fp">x</p></foreignObject><text id="tx">t</text><script id="ss"></script></svg>`,
+    );
+  };
+
+  it("refuses setText on active elements and form controls at the DOM write", () => {
+    risky();
+    // Selectors without an explicit tag get past the validator, so the engine itself must refuse.
+    engine.setModifications([mod({ rules: [{ action: "setText", selector: "[id]:not(#app):not(#plain):not(#tx)", value: "pwned" }] })]);
+    for (const id of ["s", "st", "in", "ta", "svg", "fo", "ss", "fr", "ln"]) {
+      expect(document.getElementById(id).textContent, id).not.toBe("pwned");
+    }
+    expect(document.getElementById("s").textContent).toBe("1");
+    expect(engine.report("m1").rules[0].error).toContain("refused");
+  });
+
+  it("still changes passive content, including SVG text", () => {
+    risky();
+    engine.setModifications([mod({ rules: [{ action: "setText", selector: "#plain, #tx", value: "ok" }] })]);
+    for (const id of ["plain", "tx"]) expect(document.getElementById(id).textContent).toBe("ok");
+    expect(engine.report("m1").rules[0].error).toBeUndefined();
+  });
+
+  it("restricts src and href to img, a, source and picture", () => {
+    risky();
+    document.body.insertAdjacentHTML("beforeend", '<img id="im"><a id="an">x</a>');
+    engine.setModifications([mod({ rules: [{ action: "setAttribute", selector: "#plain, #im, #an, #ln", name: "src", value: "https://x.test/a.png" }] })]);
+    expect(document.getElementById("im").getAttribute("src")).toBe("https://x.test/a.png");
+    expect(document.getElementById("plain").hasAttribute("src")).toBe(false);
+    expect(document.getElementById("ln").hasAttribute("src")).toBe(false);
+  });
+
+  it("refuses setAttribute on scripts and SVG script elements", () => {
+    risky();
+    engine.setModifications([mod({ rules: [{ action: "setAttribute", selector: "#s, #ss, #fo", name: "class", value: "x" }] })]);
+    for (const id of ["s", "ss", "fo"]) expect(document.getElementById(id).hasAttribute("class")).toBe(false);
+  });
+});
+
+describe("recycled elements", () => {
+  const card = () => document.getElementById("c1");
+
+  it("undoes the effect when the text no longer matches, and reapplies when it does again", async () => {
+    engine.setModifications([mod({ rules: [{ action: "hide", selector: ".card", containing: "MrBeast", closest: ".card" }] })]);
+    expect(card().style.display).toBe("none");
+    card().querySelector(".chan").textContent = "Someone else";
+    await wait();
+    expect(card().style.display).toBe("");
+    expect(card().getAttribute("style")).toBeNull();
+    card().querySelector(".chan").textContent = "MrBeast again";
+    await wait();
+    expect(card().style.display).toBe("none");
+  });
+
+  it("follows closest mappings: the inner match is hidden through its card", async () => {
+    engine.setModifications([mod({ rules: [{ action: "hide", selector: ".chan", containing: "mrbeast", closest: ".card" }] })]);
+    expect(visible(".card").map((c) => c.id)).toEqual(["c2"]);
+    card().querySelector(".chan").textContent = "Quiet";
+    await wait();
+    expect(visible(".card").map((c) => c.id)).toEqual(["c1", "c2"]);
+  });
+
+  it("reacts to class changes and keeps working when the selector depends on the attribute it sets", async () => {
+    engine.setModifications([mod({ rules: [
+      { action: "hide", selector: ".card.promo" },
+      { action: "setAttribute", selector: ".old", name: "class", value: "new" },
+    ] })]);
+    document.getElementById("c2").className = "card promo";
+    await wait();
+    expect(document.getElementById("c2").style.display).toBe("none");
+    document.getElementById("c2").className = "card";
+    await wait();
+    expect(document.getElementById("c2").style.display).toBe("");
+
+    document.getElementById("c3").className = "old";
+    await wait();
+    expect(document.getElementById("c3").className).toBe("new");
+    await wait();
+    expect(document.getElementById("c3").className).toBe("new");
+    engine.setModifications([]);
+    expect(document.getElementById("c3").className).toBe("old");
+  });
+
+  it("keeps a setText replacement while the text filter would no longer match its own output", async () => {
+    engine.setModifications([mod({ rules: [{ action: "setText", selector: ".chan", containing: "quiet", value: "Replaced" }] })]);
+    const chan = document.querySelector("#c2 .chan");
+    expect(chan.textContent).toBe("Replaced");
+    document.getElementById("app").insertAdjacentHTML("beforeend", "<p>noise</p>");
+    await wait();
+    expect(chan.textContent).toBe("Replaced");
+    chan.textContent = "Brand new video";
+    await wait();
+    expect(chan.textContent).toBe("Brand new video");
+  });
+
+  it("forgets removed elements", async () => {
+    engine.setModifications([mod({ rules: [{ action: "insert", selector: ".card", html: "<hr>", position: "append" }] })]);
+    card().remove();
+    await wait();
+    expect(document.querySelectorAll("[data-pxxl-owner]")).toHaveLength(2);
+  });
+
+  it("stays cheap on a big feed with constant mutations", async () => {
+    const feed = document.getElementById("app");
+    feed.innerHTML = Array.from({ length: 2000 }, (_, i) => `<div class="card"><span class="chan">Channel ${i}</span></div>`).join("");
+    const scans = [];
+    const realSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms) => realSetTimeout(() => {
+      const start = performance.now();
+      fn();
+      scans.push(performance.now() - start);
+    }, ms);
+    try {
+      engine.setModifications([mod({ rules: [{ action: "hide", selector: ".chan", containing: "Channel 7", closest: ".card" }] })]);
+      for (let i = 0; i < 10; i++) {
+        feed.children[i].className = `card c${i}`;
+        await wait(SCAN_WAIT_MS / 2);
+      }
+    } finally {
+      window.setTimeout = realSetTimeout;
+    }
+    const worst = Math.max(...scans);
+    console.info(`2000-card feed: ${scans.length} scans, worst ${worst.toFixed(1)} ms`);
+    expect(scans.length).toBeGreaterThan(5);
+    expect(worst).toBeLessThan(500);
+  });
+});
+
+describe("structural rules", () => {
+  it("rejects invalid placements, reports them, and keeps running the other rules", () => {
+    engine.setModifications([mod({ rules: [
+      { action: "insert", selector: "html", html: "<p>x</p>", position: "before" },
+      { action: "insert", selector: "body", html: "<p>x</p>", position: "after" },
+      { action: "insert", selector: "meta", html: "<p>x</p>", position: "append" },
+      { action: "hide", selector: "#side" },
+    ] })]);
+    const report = engine.report("m1");
+    expect(report.rules[0].error).toContain("cannot place");
+    expect(report.rules[1].error).toContain("cannot place");
+    expect(report.rules[3].error).toBeUndefined();
+    expect(document.getElementById("side").style.display).toBe("none");
+    expect(document.querySelectorAll("[data-pxxl-owner]")).toHaveLength(0);
+  });
+
+  it("refuses void-element children and unmovable elements, and succeeds once the page allows it", async () => {
+    document.getElementById("app").insertAdjacentHTML("beforeend", "<br id='br'>");
+    engine.setModifications([mod({ rules: [{ action: "insert", selector: "br", html: "<b>x</b>", position: "append" }] })]);
+    expect(engine.report("m1").rules[0].error).toContain("cannot have children");
+    engine.setModifications([mod({ rules: [{ action: "move", selector: "head", to: "#app", position: "append" }] })]);
+    expect(engine.report("m1").rules[0].error).toContain("cannot move");
+    expect(document.head.parentNode).toBe(document.documentElement);
+  });
+
+  it("marks a target handled only after success, so a failed one is retried", async () => {
+    engine.setModifications([mod({ rules: [{ action: "insert", selector: ".late", html: "<b>x</b>", position: "append" }] })]);
+    document.getElementById("app").insertAdjacentHTML("beforeend", "<img class='late' id='img'>");
+    await wait();
+    expect(engine.report("m1").rules[0].error).toContain("cannot have children");
+    document.getElementById("img").replaceWith(Object.assign(document.createElement("div"), { className: "late", id: "div" }));
+    await wait();
+    expect(engine.report("m1").rules[0].error).toBeUndefined();
+    expect(document.querySelectorAll("#div [data-pxxl-owner]")).toHaveLength(1);
+  });
+});

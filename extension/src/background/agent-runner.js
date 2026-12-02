@@ -1,8 +1,9 @@
 // Chooses the brain for one in-page chat message (own API key, or a local CLI through a bridge)
 // and streams panel events. Panel event kinds: text, tool, tool_result, done, error.
 
-import { SERVE_COMMAND } from "../common/commands.js";
-import { LOCAL_PROVIDERS, isConfigured, isLocalProvider, resolveEndpoint } from "../common/providers.js";
+import { PAIRING_WHERE, SERVE_COMMAND } from "../common/commands.js";
+import { hasDataConsent } from "../common/data-consent.js";
+import { API_PROVIDERS, LOCAL_PROVIDERS, isConfigured, isLocalProvider, resolveEndpoint } from "../common/providers.js";
 import { toolLabel } from "../common/tool-labels.js";
 import { AgentAbort, runOpenAiAgent } from "./agent-openai.js";
 
@@ -11,7 +12,7 @@ const asConversation = (history, text) =>
     ? `Earlier in this chat:\n${history.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n")}\n\nNew request: ${text}`
     : text;
 
-export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn = fetch }) {
+export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn = fetch, dataConsent = hasDataConsent }) {
   /** Drive a local CLI via a bridge; resolves with its final text. */
   function runLocal({ agent, prompt, tabId, signal, emit }) {
     return new Promise((resolve, reject) => {
@@ -42,13 +43,22 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
 
   function missingBridgeEvent(agent) {
     const label = LOCAL_PROVIDERS[agent].label.replace(" on this computer", "");
-    const connected = bridges.status().length > 0;
+    if (bridges.status().length > 0) {
+      return {
+        kind: "error",
+        message: `The Perso XXL helper is running, but it could not find ${label} on your computer. Install ${label}, sign in to it once, then try again.`,
+      };
+    }
+    if (bridges.isUnpaired()) {
+      return {
+        kind: "error",
+        message: `A Perso XXL helper is running but it isn't paired with this browser yet. ${PAIRING_WHERE} Run it once in a terminal, then try again.`,
+      };
+    }
     return {
       kind: "error",
-      message: connected
-        ? `The Perso XXL helper is running, but it could not find ${label} on your computer. Install ${label}, sign in to it once, then try again.`
-        : `${label} runs through a small helper on your computer. Open a terminal, run this command, leave it open, and try again:`,
-      command: connected ? undefined : SERVE_COMMAND,
+      message: `${label} runs through a small helper on your computer. First pair it with this browser: ${PAIRING_WHERE} Run it once in a terminal. Then run this command, leave it open, and try again:`,
+      command: SERVE_COMMAND,
     };
   }
 
@@ -58,7 +68,7 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
    */
   async function run({ tab, text, signal, emit }) {
     const settings = await store.getSettings();
-    if (!isConfigured(settings) || !settings.provider) {
+    if (!isConfigured(settings)) {
       return emit({ kind: "error", code: "not_configured", message: "Choose how Perso XXL should think in the settings first." });
     }
     const past = await history.read(tab.id);
@@ -71,13 +81,22 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
         if (!bridges.findAgent(agent)) return emit(missingBridgeEvent(agent));
         reply = await runLocal({ agent, prompt: asConversation(past, text), tabId: tab.id, signal, emit });
       } else {
+        if (!(await dataConsent())) {
+          return emit({
+            kind: "error",
+            code: "no_data_consent",
+            message: `Perso XXL needs your permission to send page content to ${API_PROVIDERS[settings.provider].label}. Open the settings, pick your provider again and allow it.`,
+          });
+        }
         const host = new URL(tab.url).hostname;
         reply = await runOpenAiAgent({
           endpoint: resolveEndpoint(settings),
           history: past,
           userText: text,
           context: `The user is chatting from the Perso XXL panel on tab ${tab.id} (${host}). Page tools act on that tab by default.`,
-          callTool: (name, args) => dispatcher.run(name, { tabId: tab.id, ...args }),
+          tabId: tab.id,
+          // Page text can carry prompt injection: this chat may only ever touch the tab it was opened on.
+          callTool: (name, args) => dispatcher.run(name, args, { lock: { tabId: tab.id } }),
           emit,
           fetchFn,
           signal,

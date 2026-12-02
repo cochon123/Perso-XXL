@@ -48,6 +48,7 @@
         <label id="base-url-field" hidden>Base URL
           <input id="base-url" type="url" placeholder="http://localhost:11434/v1" autocomplete="off" spellcheck="false">
         </label>
+        <p class="hint" id="data-notice">When you ask for a change, Perso XXL sends <strong><span id="data-provider">your provider</span></strong> your message, the text and structure of the page you are on, screenshots of that tab, and its title and address. Nothing goes to anyone else. Firefox asks you to allow this when you choose a provider.</p>
         <label>API key <a id="key-link" href="#" target="_blank" rel="noopener" hidden>Get a key</a>
           <input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key">
         </label>
@@ -74,10 +75,13 @@
       <h2 id="agent-title">Use from your AI agent</h2>
       <p>Already use Claude Code, Codex, Cursor or another MCP-capable agent? Let it drive Perso XXL directly, with no API key.</p>
       <p><span id="bridge-pill" class="pill">Checking…</span> <button id="rescan" type="button" class="link">Check again</button></p>
-      <p>Easiest: run this once in a terminal. It connects every agent it finds.</p>
+      <p>Easiest: copy this, paste it in a terminal and run it once. It pairs this browser with your computer and connects every agent it finds.</p>
       <div class="command"><code id="setup-command"></code><button type="button" data-copy="#setup-command">Copy</button></div>
+      <p class="hint">The code in this command is a private key: anyone who has it can drive your browser through the helper. Keep it to yourself. <button id="reset-pairing" type="button" class="link">Reset pairing</button></p>
       <details>
         <summary>Set it up by hand</summary>
+        <p>Pair this browser once (the commands below do not do it for you)</p>
+        <div class="command"><code id="pair-command"></code><button type="button" data-copy="#pair-command">Copy</button></div>
         <p>Claude Code</p>
         <div class="command"><code id="claude-command"></code><button type="button" data-copy="#claude-command">Copy</button></div>
         <p>Codex</p>

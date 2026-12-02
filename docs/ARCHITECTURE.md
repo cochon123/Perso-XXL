@@ -41,7 +41,7 @@ shared/                 pure JS (no DOM, no node APIs). Imported by bridge AND b
   tools.js              THE tool definitions (name, description, JSON schema, where it runs)
   instructions.js       agent instructions (MCP `instructions` + BYOK system prompt)
   modification.js       validateModification(), scope matching, sanitizers for CSS / style values
-bridge/                 node CLI: `perso-xxl mcp | serve | doctor | setup`
+bridge/                 node CLI: `perso-xxl mcp | serve | doctor | setup | pair`
 extension/              MV3 extension source (Chrome + Firefox from one tree)
   manifest.json         base manifest (Chrome flavour); build derives the Firefox one
   src/background/       service worker / event page
@@ -134,24 +134,72 @@ Text returned from pages is untrusted and is wrapped with a short
 - Each bridge process listens on the first free port in `127.0.0.1:47820–47829`.
 - The bridge only accepts WebSocket upgrades whose `Origin` starts with
   `chrome-extension://` or `moz-extension://` (web pages cannot fake Origin, so a
-  website cannot drive your browser through the bridge).
+  website cannot drive your browser through the bridge). That keeps websites out; it does not tell
+  one extension, or one local process, from another, so the two sides also authenticate each other
+  (see "Pairing" below).
 - The extension background keeps a connection to every live bridge port. It scans the
   range on startup, on a `chrome.alarms` tick (every 30 s), when the panel opens, and when a
   connected bridge sends `rescan`. A bridge that has no extension yet waits up to 40 s
   for one before failing a call with a helpful message.
 - JSON messages (all have `type`):
-  - ext → bridge `hello {protocol, extensionVersion, browser}`; bridge → ext `hello {protocol, role, bridgeVersion, agents}`
-    (`role` = `"mcp"` | `"serve"`, `agents` = which local CLIs were found, e.g. `["claude","codex"]`).
+  - ext → bridge `hello {protocol, extensionVersion, browser, keyId, nonce}`; bridge → ext
+    `hello {protocol, role, bridgeVersion, agents, proof, nonce, lockTabId?}`, then ext → bridge `auth {proof}`
+    (the handshake is described under "Pairing"). `role` = `"mcp"` | `"serve"`, `agents` = which local CLIs
+    were found, e.g. `["claude","codex"]`. A bridge that does not know `keyId` answers `{type:"unpaired"}` and closes.
   - bridge → ext `call {id, tool, args}`; ext → bridge `result {id, result}`.
   - `ping` / `pong` every 20 s (also keeps the Chrome service worker alive).
   - bridge → ext `rescan` (a new bridge port just came up).
-  - ext → bridge `agent_run {id, agent:"claude"|"codex", prompt, tabId}`; bridge → ext
+  - (only after the handshake) ext → bridge `agent_run {id, agent:"claude"|"codex", prompt, tabId}`; bridge → ext
     `agent_event {id, event}` where `event` is `{kind:"text", text}` | `{kind:"tool", name}` |
     `{kind:"done", text}` | `{kind:"error", message}`; ext → bridge `agent_cancel {id}`.
 
 `agent_run` makes the bridge spawn the official CLI non-interactively in an empty temp dir, with
-Perso XXL as its only MCP server (a child `perso-xxl mcp` process), and the tab id in the prompt.
-The child binds the next port; the parent sends `rescan` so the extension connects right away.
+Perso XXL as its only MCP server (a child `perso-xxl mcp --pin-key <keyId> --lock-tab <tabId>` process), and the
+tab id in the prompt. The child binds the next port; the parent sends `rescan` so the extension connects right away.
+The child only serves the browser the run came from (`--pin-key`), announces `lockTabId` in its hello, and the
+extension then passes `{ lock: { tabId } }` to the dispatcher for every call on that connection, which confines
+page tools, `list_tabs`, screenshots and modification writes to that tab and its site. A locked bridge is never
+offered `agent_run`.
+
+The spawned CLI is limited to Perso XXL's tools and gets a minimal environment (PATH, HOME, locale, proxy and
+certificate variables, and the CLI's own auth/config variables):
+- Claude Code: `--tools ""` (no built-in tools), `--settings '{"disableAllHooks":true}'` (the user's hooks would
+  otherwise run commands), `--strict-mcp-config`, `--disable-slash-commands`, only `mcp__perso-xxl__*` allowed.
+- Codex: `--ignore-user-config`, `--sandbox read-only`, and the shell, unified exec, apps/connectors, plugins, multi-agent,
+  image, browser/computer-use, hooks and web search tools disabled (`--disable <feature>`, `web_search="disabled"`;
+  see `CODEX_DISABLED_FEATURES` in `bridge/local-agents.js`). Code mode stays on because Codex calls MCP tools through it;
+  its JavaScript runtime has no filesystem or process access.
+
+On Windows an npm-installed CLI is a `.cmd` shim that `spawn` cannot start; `bridge/executables.js` prefers a native
+`.exe` and otherwise runs the shim's JavaScript entry with node.
+
+### Pairing
+
+Any extension can open a WebSocket to the bridge and any local process can listen on the port range, so each side
+proves it holds a shared secret before the other trusts it.
+
+- **Secret.** The extension creates 32 random bytes on first need and keeps them in `chrome.storage.local.pairing`
+  as `{ secret (hex), keyId }`; `keyId` = first 12 hex chars of SHA-256 over the raw secret bytes. The settings page
+  ("Use from your AI agent") shows `npx -y github:cochon123/Perso-XXL setup --pair pxxl_<secret hex>` and a "Reset pairing"
+  button that rotates the secret and drops every connection. Only extension pages can read it (via `pairing-get` messages).
+- **Bridge side.** `perso-xxl pair <code>` / `setup --pair <code>` store the secret in `pairing.json` under
+  `$XDG_CONFIG_HOME/perso-xxl` (default `~/.config/perso-xxl`) or `%APPDATA%\perso-xxl`, mode 0600, one entry per
+  browser/profile keyed by `keyId` (`{ secret, label, createdAt }`). The file is re-read on every hello, so pairing
+  takes effect without restarting running bridges. `PERSO_XXL_PAIRING_FILE` overrides the path (used for child bridges).
+- **Handshake** (nonces are 16 random bytes, hex; HMAC is HMAC-SHA256 keyed with the raw secret bytes, output hex):
+  1. ext → bridge `hello {protocol, extensionVersion, browser, keyId, nonce: extNonce}`
+  2. bridge: unknown `keyId` → `{type:"unpaired"}` and close. Otherwise bridge → ext
+     `hello {..., proof: HMAC(secret, "bridge:" + extNonce), nonce: bridgeNonce}`
+  3. ext verifies `proof` (constant-time); a bad proof closes the connection. The extension answers no `call`
+     and believes nothing from a bridge that has not proven itself.
+  4. ext → bridge `auth {proof: HMAC(secret, "ext:" + bridgeNonce)}`
+  5. bridge verifies (constant-time). Only now does it send `call`s or accept `agent_run`/`agent_cancel`/`result`.
+     A connection that has not authenticated within `AUTH_TIMEOUT_MS` (5 s) is closed.
+- **Status in the extension:** connected (a bridge proved itself), "found a helper that isn't paired" (it received `unpaired`
+  and nothing is connected; shown for 60 s), or none running.
+- **One browser per session.** A bridge process serves one MCP session. It pins the browser (by `keyId`) of the first call and
+  keeps using it; if that browser disconnects it waits up to `EXTENSION_WAIT_MS` for the same `keyId` to return and only then
+  falls back to another browser. A hub started with `--pin-key` never falls back.
 
 ## Storage
 

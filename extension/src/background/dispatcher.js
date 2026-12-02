@@ -1,7 +1,16 @@
 // Runs any tool from shared/tools.js. `run` always resolves with an MCP-shaped result.
+//
+// `run(name, args, { lock: { tabId } })` confines a caller that may be fed hostile page text (the in-page
+// chat, or a bridge connection tied to one tab) to that tab, so a prompt injection cannot reach other
+// tabs or other sites' saved modifications:
+//   - page tools always act on the locked tab; an explicit other `tabId` is an error;
+//   - list_tabs and screenshot only ever see that tab;
+//   - save_modification needs a scope host that covers the tab's hostname (and, when updating by id,
+//     an existing modification that does too);
+//   - list / set_enabled / delete only see modifications whose scope covers the tab's hostname.
 
 import { TOOLS_BY_NAME, TOOL_NAMES, errorResult, textResult, untrusted } from "../../../shared/tools.js";
-import { scopeMatches } from "../../../shared/modification.js";
+import { hostMatches, scopeMatches } from "../../../shared/modification.js";
 import { RPC } from "../common/messages.js";
 import { formatErrors } from "../common/storage.js";
 import { TabError, createTabMessenger, isWebUrl } from "./tab-messaging.js";
@@ -39,10 +48,21 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
     return tab;
   }
 
+  /** Hostname of the locked tab right now (its page may have navigated since the lock was made). */
+  async function lockedHost(lock) {
+    return new URL((await resolveTab(lock.tabId)).url).hostname;
+  }
+
+  /** The saved modification `id`, or null when it does not exist or (when locked) is for another site. */
+  async function visibleModification(id, lock) {
+    const mod = await store.get(id);
+    return mod && (!lock || hostMatches(mod.scope.host, await lockedHost(lock))) ? mod : null;
+  }
+
   const handlers = {
-    async list_tabs() {
+    async list_tabs(_args, lock) {
       const active = await activeTab();
-      const open = (await tabs.query({})).filter((t) => isWebUrl(t.url));
+      const open = (await tabs.query({})).filter((t) => isWebUrl(t.url) && (!lock || t.id === lock.tabId));
       const list = open.map((t) => ({ id: t.id, title: t.title ?? "", url: t.url, active: t.id === active?.id }));
       return textResult(untrusted(JSON.stringify(list, null, 2)));
     },
@@ -69,7 +89,15 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
       return { content: [{ type: "image", data: dataUrl.replace(/^data:image\/png;base64,/, ""), mimeType: "image/png" }] };
     },
 
-    async save_modification({ tabId, id, modification }) {
+    async save_modification({ tabId, id, modification }, lock) {
+      if (lock) {
+        const host = await lockedHost(lock);
+        const scopeHost = modification?.scope?.host;
+        if (typeof scopeHost === "string" && !hostMatches(scopeHost, host)) {
+          return errorResult(`Not saved: this chat can only save changes for ${host} (scope.host "${scopeHost}" does not cover it).`);
+        }
+        if (id && !(await visibleModification(id, lock))) return errorResult(`No saved modification has id "${id}".`);
+      }
       const result = await store.save(modification ?? {}, id);
       if (!result.ok) return errorResult(`Not saved: ${formatErrors(result.errors)}`);
       const { value, warnings } = result;
@@ -83,18 +111,21 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
       return textResult(lines.join("\n"));
     },
 
-    async list_modifications({ host }) {
-      const mods = await store.list({ host: typeof host === "string" && host ? host : undefined });
+    async list_modifications({ host }, lock) {
+      const wanted = lock ? await lockedHost(lock) : typeof host === "string" && host ? host : undefined;
+      const mods = await store.list({ host: wanted });
       return textResult(mods.length ? JSON.stringify(mods, null, 2) : "No saved modifications.");
     },
 
-    async set_modification_enabled({ id, enabled }) {
+    async set_modification_enabled({ id, enabled }, lock) {
+      if (!(await visibleModification(id, lock))) return errorResult(`No saved modification has id "${id}".`);
       const mod = await store.setEnabled(id, enabled);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
       return textResult(`"${mod.title}" is now ${mod.enabled ? "on" : "off"}.`);
     },
 
-    async delete_modification({ id }) {
+    async delete_modification({ id }, lock) {
+      if (!(await visibleModification(id, lock))) return errorResult(`No saved modification has id "${id}".`);
       const mod = await store.remove(id);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
       return textResult(`Deleted "${mod.title}".`);
@@ -118,12 +149,18 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
     return result;
   }
 
-  async function run(name, args) {
+  async function run(name, args, { lock } = {}) {
     const tool = TOOLS_BY_NAME[name];
     if (!tool) return errorResult(`Unknown tool "${name}". Available tools: ${TOOL_NAMES.join(", ")}.`);
-    const input = args && typeof args === "object" ? args : {};
+    let input = args && typeof args === "object" ? args : {};
     try {
-      return tool.runsIn === "content" ? await callContent(name, input) : await handlers[name](input);
+      if (lock) {
+        if (input.tabId != null && input.tabId !== lock.tabId) {
+          throw new TabError(`This session is limited to tab ${lock.tabId}; it cannot use tab ${input.tabId}.`);
+        }
+        input = { ...input, tabId: lock.tabId };
+      }
+      return tool.runsIn === "content" ? await callContent(name, input) : await handlers[name](input, lock);
     } catch (error) {
       return errorResult(error instanceof TabError ? error.message : `Perso XXL hit an unexpected error: ${error?.message ?? error}`);
     }

@@ -3,7 +3,7 @@
   "name": "Perso XXL",
   "version": "0.0.0",
   "description": "Change how any website looks by describing it. Saved per site, applied on every visit.",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "120",
   "icons": {
     "16": "assets/icons/icon-16.png",
     "32": "assets/icons/icon-32.png",

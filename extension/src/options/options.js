@@ -4,14 +4,16 @@ import {
   CLAUDE_MCP_COMMAND,
   CODEX_MCP_COMMAND,
   MCP_JSON,
+  PAIR_COMMAND_PREFIX,
+  PAIRING_SETUP_PREFIX,
   SERVE_COMMAND,
-  SETUP_COMMAND,
 } from "../common/commands.js";
 import { RPC } from "../common/messages.js";
+import { requestDataConsent } from "../common/data-consent.js";
 import { API_PROVIDERS, LOCAL_PROVIDERS, isLocalProvider, testProvider } from "../common/providers.js";
-import { createStore } from "../common/storage.js";
+import { createStoreClient } from "../common/storage.js";
 
-const store = createStore();
+const store = createStoreClient();
 const $ = (selector) => document.querySelector(selector);
 const ALL_SITES = { origins: ["<all_urls>"] };
 const BRIDGE_POLL_MS = 3000;
@@ -46,7 +48,6 @@ async function initPermission() {
 
 function initCommands() {
   $("#serve-command").textContent = SERVE_COMMAND;
-  $("#setup-command").textContent = SETUP_COMMAND;
   $("#claude-command").textContent = CLAUDE_MCP_COMMAND;
   $("#codex-command").textContent = CODEX_MCP_COMMAND;
   $("#mcp-json").textContent = MCP_JSON;
@@ -66,13 +67,16 @@ function initCommands() {
 // ---- bridge status ----------------------------------------------------------------------------
 
 let bridges = [];
+let unpaired = false;
 
 async function refreshBridges(rescan = false) {
   try {
     const status = await chrome.runtime.sendMessage({ type: rescan ? RPC.BRIDGE_RESCAN : RPC.BRIDGE_STATUS });
     bridges = status?.bridges ?? [];
+    unpaired = Boolean(status?.unpaired);
   } catch {
     bridges = [];
+    unpaired = false;
   }
   renderBridges();
 }
@@ -83,7 +87,9 @@ function renderBridges() {
   pill.classList.toggle("on", bridges.length > 0);
   pill.textContent = bridges.length
     ? `Connected${agents.length ? ` · found ${agents.join(", ")}` : ""}`
-    : "Not connected — no helper is running yet";
+    : unpaired
+      ? "Found a Perso XXL helper, but it isn't paired with this browser. Copy the command below and run it."
+      : "Not connected — no helper is running yet";
   renderLocalStatus();
 }
 
@@ -98,12 +104,43 @@ function renderLocalStatus() {
     ? `${label.replace(" on this computer", "")} was found. You are all set.`
     : bridges.length
       ? `The helper is running but ${label.replace(" on this computer", "")} was not found on this computer.`
-      : "Waiting for the helper…";
+      : unpaired
+        ? 'A helper is running but it isn\'t paired with this browser yet. Under "Use from your AI agent" below, copy the command and run it once.'
+        : "Waiting for the helper…";
+}
+
+// ---- pairing -----------------------------------------------------------------------------------
+
+async function showPairing(type) {
+  const pairing = await chrome.runtime.sendMessage({ type });
+  $("#setup-command").textContent = PAIRING_SETUP_PREFIX + pairing.code;
+  $("#pair-command").textContent = PAIR_COMMAND_PREFIX + pairing.code;
+}
+
+function initPairing() {
+  showPairing(RPC.PAIRING_GET);
+  const reset = $("#reset-pairing");
+  reset.addEventListener("click", async () => {
+    if (!reset.classList.contains("danger")) {
+      reset.classList.add("danger");
+      reset.textContent = "Really reset? Paired helpers will need the new command";
+      setTimeout(() => {
+        reset.classList.remove("danger");
+        reset.textContent = "Reset pairing";
+      }, 5000);
+      return;
+    }
+    reset.classList.remove("danger");
+    reset.textContent = "Reset pairing";
+    await showPairing(RPC.PAIRING_RESET);
+    refreshBridges(true);
+  });
 }
 
 // ---- "Your AI" ---------------------------------------------------------------------------------
 
-let settings = null;
+let settings = null; // effective settings: the stored ones with the default provider filled in
+let pendingPatch = {}; // changes not yet sent to the background
 let saveTimer = null;
 
 const modeOf = (provider) => (isLocalProvider(provider) ? provider : "api");
@@ -119,9 +156,10 @@ function renderSettings() {
   $("#api-fields").hidden = mode !== "api";
   $("#local-fields").hidden = mode === "api";
   if (mode === "api") {
-    const id = settings.provider || "openrouter";
+    const id = settings.provider;
     const preset = API_PROVIDERS[id];
     $("#provider").value = id;
+    $("#data-provider").textContent = preset.label;
     $("#base-url-field").hidden = id !== "custom";
     $("#base-url").value = settings.baseUrl;
     $("#api-key").value = settings.apiKey;
@@ -135,9 +173,12 @@ function renderSettings() {
 
 function scheduleSave(patch) {
   settings = { ...settings, ...patch };
+  pendingPatch = { ...pendingPatch, ...patch };
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
-    await store.saveSettings(settings);
+    const patchToSend = pendingPatch;
+    pendingPatch = {};
+    await store.saveSettings(patchToSend);
     $("#saved").textContent = "Saved.";
     setTimeout(() => ($("#saved").textContent = ""), 1500);
   }, SAVE_DEBOUNCE_MS);
@@ -146,6 +187,7 @@ function scheduleSave(patch) {
 function initSettingsForm() {
   for (const radio of document.querySelectorAll('input[name="mode"]')) {
     radio.addEventListener("change", () => {
+      if (radio.value === "api") requestDataConsent();
       // A key must never be sent to a provider it was not made for, so switching clears it.
       scheduleSave(radio.value === "api" ? { provider: "openrouter", apiKey: "", model: "", baseUrl: "" } : { provider: radio.value });
       renderSettings();
@@ -153,6 +195,7 @@ function initSettingsForm() {
     });
   }
   $("#provider").addEventListener("change", (e) => {
+    requestDataConsent();
     scheduleSave({ provider: e.target.value, apiKey: "", model: "", baseUrl: "" });
     renderSettings();
   });
@@ -166,7 +209,7 @@ async function runTest() {
   const result = $("#test-result");
   result.className = "";
   result.textContent = "Testing…";
-  const outcome = await testProvider({ ...settings, provider: settings.provider || "openrouter" });
+  const outcome = await testProvider(settings);
   result.className = outcome.ok ? "ok" : "bad";
   result.textContent = outcome.message;
   const list = $("#model-list");
@@ -272,6 +315,7 @@ function initTransfer() {
 
 async function init() {
   initCommands();
+  initPairing();
   initProviderSelect();
   initSettingsForm();
   initTransfer();
@@ -284,7 +328,8 @@ async function init() {
 
   initPermission();
   refreshBridges(true);
-  setInterval(refreshBridges, BRIDGE_POLL_MS);
+  // While nothing is connected, look for helpers on every tick so a freshly pasted pairing command shows up at once.
+  setInterval(() => refreshBridges(bridges.length === 0), BRIDGE_POLL_MS);
 }
 
 init();

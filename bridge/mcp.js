@@ -13,6 +13,8 @@ const INVALID_REQUEST = -32600;
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
 
+const isValidId = (id) => typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+
 /**
  * Serves MCP on `input`/`output` until `input` ends.
  * `callTool(name, args)` must resolve to an MCP tool result or throw.
@@ -27,11 +29,15 @@ export function serveMcp({ callTool, input = process.stdin, output = process.std
   const fail = (id, code, message) => write({ jsonrpc: "2.0", id, error: { code, message } });
 
   async function handle(msg) {
-    if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof msg.method !== "string") {
-      return fail(msg?.id ?? null, INVALID_REQUEST, "Invalid JSON-RPC request");
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return fail(null, INVALID_REQUEST, "Invalid JSON-RPC request");
+    // A message without an id is a notification (initialized, cancelled, ...): never answered, never executed.
+    if (msg.id === undefined) return;
+    if (!isValidId(msg.id)) return fail(null, INVALID_REQUEST, "Request id must be a string or a number");
+    if (msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      return fail(msg.id, INVALID_REQUEST, 'Invalid JSON-RPC request: expected jsonrpc "2.0" and a method');
     }
-    const isNotification = msg.id === undefined;
     const params = msg.params ?? {};
+    if (typeof params !== "object" || Array.isArray(params)) return fail(msg.id, INVALID_PARAMS, "params must be an object");
 
     switch (msg.method) {
       case "initialize": {
@@ -52,8 +58,7 @@ export function serveMcp({ callTool, input = process.stdin, output = process.std
         return reply(msg.id, await runTool(params.name, params.arguments));
       }
       default:
-        // Notifications (initialized, cancelled, ...) need no answer.
-        if (!isNotification) fail(msg.id, METHOD_NOT_FOUND, `Method not found: ${msg.method}`);
+        fail(msg.id, METHOD_NOT_FOUND, `Method not found: ${msg.method}`);
     }
   }
 
@@ -81,7 +86,7 @@ export function serveMcp({ callTool, input = process.stdin, output = process.std
     }
     handle(msg).catch((err) => {
       console.error(`mcp: internal error: ${err.stack ?? err}`);
-      if (msg?.id !== undefined) fail(msg.id, -32603, "Internal error");
+      if (isValidId(msg?.id)) fail(msg.id, -32603, "Internal error");
     });
   });
 

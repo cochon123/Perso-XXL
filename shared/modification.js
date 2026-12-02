@@ -24,6 +24,21 @@ export const ATTRIBUTE_ALLOW_LIST = Object.freeze([
   "title", "alt", "placeholder", "aria-label", "href", "src", "target", "rel", "class", "lang", "dir",
 ]);
 
+// Elements setText / setAttribute must never touch: they run code, load resources, change the
+// document's behaviour, or (style) would bypass the CSS sanitizer.
+export const ACTIVE_TAGS = Object.freeze([
+  "script", "style", "link", "meta", "base", "title", "iframe", "frame", "frameset", "object", "embed", "template", "noscript",
+]);
+// Inside <svg> / <math>, these can run scripts, embed HTML, or re-target resources.
+export const ACTIVE_FOREIGN_TAGS = Object.freeze([
+  "script", "style", "foreignobject", "use", "animate", "animatemotion", "animatetransform", "set", "annotation-xml",
+]);
+// setText replaces all children: not on form controls (it would change their value) or the document skeleton.
+export const NO_SET_TEXT_TAGS = Object.freeze(["input", "textarea", "select", "option", "html", "head", "body"]);
+export const TEXT_FOREIGN_TAGS = Object.freeze(["text", "tspan"]);
+// `src` / `href` change what a page loads or links to; only plain media and link elements may carry them.
+export const URL_ATTRIBUTE_TAGS = Object.freeze(["img", "a", "source", "picture"]);
+
 // Fields each action understands, besides the common ones every rule may carry.
 const COMMON_RULE_FIELDS = ["action", "selector", "containing", "matching", "closest"];
 const ACTION_FIELDS = {
@@ -81,6 +96,30 @@ const decodeCssEscapes = (css) =>
 
 const isAllowedCssUrl = (url) => /^https:\/\//i.test(url.trim()) || /^data:image\//i.test(url.trim());
 
+const withoutComments = (css) => decodeCssEscapes(css).replace(/\/\*[\s\S]*?\*\//g, "");
+
+/** Whether a selector (or stylesheet) matches on attribute values or :has(), which can reveal page data. */
+export function usesValueSelectors(css) {
+  const text = withoutComments(css).replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+  return /\[[^\]]*=/.test(text) || /:has\(/i.test(text);
+}
+
+export const hasRemoteUrl = (css) => cssUrls(withoutComments(css)).some((url) => /^https:\/\//i.test(url.trim()));
+
+export const EXFILTRATION_HINT =
+  "a remote url(https://…) combined with attribute-value selectors ([x=…], [x^=…], …) or :has() can leak page data to that server; " +
+  "put image backgrounds in a separate modification without attribute-value selectors or :has()";
+
+/** Every url() / image-set() target in a piece of CSS text. */
+function cssUrls(text) {
+  const urls = [];
+  for (const m of text.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) urls.push(m[1] ?? m[2] ?? m[3] ?? "");
+  for (const set of text.matchAll(/image-set\(([^)]*)\)/gi)) {
+    for (const m of set[1].matchAll(/(["'])(.*?)\1/g)) urls.push(m[2]);
+  }
+  return urls;
+}
+
 /** Problems found in a piece of CSS text (a whole stylesheet or one property value). */
 function cssProblems(css) {
   const problems = [];
@@ -91,12 +130,7 @@ function cssProblems(css) {
     if (views.some((v) => pattern.test(v))) problems.push(`${label} is not allowed`);
   }
   const text = views[2];
-  const urls = [];
-  for (const m of text.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi)) urls.push(m[1] ?? m[2] ?? m[3] ?? "");
-  for (const set of text.matchAll(/image-set\(([^)]*)\)/gi)) {
-    for (const m of set[1].matchAll(/(["'])(.*?)\1/g)) urls.push(m[2]);
-  }
-  for (const url of urls) {
+  for (const url of cssUrls(text)) {
     if (!isAllowedCssUrl(url)) problems.push(`url(${short(url.trim())}) is not allowed; url() may only use https: or data:image/ resources`);
   }
   return problems;
@@ -109,6 +143,7 @@ export function sanitizeCss(css) {
   const errors = [];
   if (trimmed.length > LIMITS.css) errors.push(`css is ${trimmed.length} chars; the limit is ${LIMITS.css}`);
   errors.push(...cssProblems(trimmed));
+  if (hasRemoteUrl(trimmed) && usesValueSelectors(trimmed)) errors.push(`this stylesheet has ${EXFILTRATION_HINT}`);
   return errors.length ? { ok: false, css: "", errors } : { ok: true, css: trimmed, errors };
 }
 
@@ -277,6 +312,31 @@ function readSelector(rule, key, at, errors, missing) {
   return selector;
 }
 
+/** Tag names a selector's subject compounds name explicitly (`div > script, p.x` gives script and p). */
+function subjectTags(selector) {
+  let flat = selector.replace(/\\./g, "").replace(/"[^"]*"|'[^']*'/g, '""').replace(/\[[^\]]*\]/g, "");
+  for (let previous; previous !== flat; ) {
+    previous = flat;
+    flat = flat.replace(/\([^()]*\)/g, "");
+  }
+  return flat
+    .split(",")
+    .map((part) => /^[a-z][a-z0-9-]*/i.exec(part.trim().split(/[\s>+~]+/).pop())?.[0].toLowerCase())
+    .filter(Boolean);
+}
+
+/** Reject selectors that obviously aim setText / setAttribute at elements they must never change. */
+function checkRuleTarget(rule, name, at, errors) {
+  const tags = subjectTags(rule.selector ?? "");
+  const blocked = tags.find((t) => ACTIVE_TAGS.includes(t) || ACTIVE_FOREIGN_TAGS.includes(t) || (rule.action === "setText" && NO_SET_TEXT_TAGS.includes(t)));
+  if (blocked) {
+    errors.push(`${at}.selector targets <${blocked}>, which '${rule.action}' never changes (scripts, styles, frames, form controls and similar are off limits)`);
+  } else if (rule.action === "setAttribute" && (name === "src" || name === "href")) {
+    const other = tags.find((t) => !URL_ATTRIBUTE_TAGS.includes(t));
+    if (other) errors.push(`${at}: \`${name}\` can only be set on ${URL_ATTRIBUTE_TAGS.join(", ")} elements, not <${other}>`);
+  }
+}
+
 function validateRule(rule, index, errors, warnings) {
   const at = `rules[${index}]`;
   if (!isPlainObject(rule)) {
@@ -309,11 +369,15 @@ function validateRule(rule, index, errors, warnings) {
   switch (action) {
     case "style":
       out.style = readStyleObject(rule, at, errors);
+      if (out.style && Object.values(out.style).some(hasRemoteUrl) && usesValueSelectors(`${out.selector ?? ""} ${out.closest ?? ""}`)) {
+        errors.push(`${at}: the selector uses attribute-value selectors or :has() and a style value has a remote url(); ${EXFILTRATION_HINT}`);
+      }
       break;
     case "setText":
       if (typeof rule.value !== "string") errors.push(`${at}: action 'setText' needs \`value\` (the new text, a string)`);
       else if (rule.value.length > LIMITS.text) errors.push(`${at}.value is ${rule.value.length} chars; the limit is ${LIMITS.text}`);
       else out.value = rule.value;
+      checkRuleTarget(rule, undefined, at, errors);
       break;
     case "setAttribute": {
       const name = readString(rule, "name", `${at}.name`, errors, { missing: `${at}: action 'setAttribute' needs \`name\`` })?.toLowerCase();
@@ -322,6 +386,7 @@ function validateRule(rule, index, errors, warnings) {
       } else if (name) {
         out.name = name;
       }
+      checkRuleTarget(rule, name, at, errors);
       if (typeof rule.value !== "string") {
         errors.push(`${at}: action 'setAttribute' needs \`value\` (a string)`);
       } else if (rule.value.length > LIMITS.attributeValue) {

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Perso XXL local bridge. See `perso-xxl help`.
 
-import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -9,8 +8,10 @@ import { createInterface } from "node:readline/promises";
 import { connect } from "node:net";
 import { HOST } from "../shared/protocol.js";
 import { BRIDGE_VERSION, Hub, extensionWaitFromEnv, portsFromEnv } from "./hub.js";
-import { agentVersion, attachLocalAgents, findOnPath } from "./local-agents.js";
+import { resolveCommand, runCommand } from "./executables.js";
+import { agentVersion, attachLocalAgents } from "./local-agents.js";
 import { serveMcp } from "./mcp.js";
+import { addPairing, pairingFilePath, readPairings } from "./pairing.js";
 
 const PACKAGE_SPEC = "github:cochon123/Perso-XXL";
 const SERVER_NAME = "perso-xxl";
@@ -23,14 +24,16 @@ const USAGE = `Perso XXL bridge ${BRIDGE_VERSION}
 Usage: npx -y ${PACKAGE_SPEC} <command>
 
 Commands:
+  setup    Pair with your browser and register Perso XXL in Claude Code and Codex
+           (--pair <code> from the extension settings; --yes to skip the prompts)
+  pair     Pair with a browser: pair <code from the extension settings> [--label name]
   mcp      MCP server over stdio (what Claude Code, Codex, Cursor, ... launch)
   serve    Bridge for the in-browser chat with your local Claude Code / Codex CLI
-  setup    Register Perso XXL as an MCP server in Claude Code and Codex (--yes to skip the prompt)
-  doctor   Check Node, agent CLIs, ports and whether the browser extension connects
+  doctor   Check Node, agent CLIs, pairing, ports and whether the browser extension connects
   help     Show this help
 `;
 
-const commands = { mcp, serve, setup, doctor, help };
+const commands = { mcp, serve, setup, pair, doctor, help };
 
 async function main() {
   const [command = "help", ...args] = process.argv.slice(2);
@@ -48,8 +51,15 @@ function help() {
   console.log(USAGE);
 }
 
-function newHub(role, log) {
-  return new Hub({ role, ports: portsFromEnv(), extensionWaitMs: extensionWaitFromEnv(), log });
+/** The value after `--name` or in `--name=value`, or undefined. */
+function flagValue(args, name) {
+  const index = args.findIndex((arg) => arg === name || arg.startsWith(`${name}=`));
+  if (index < 0) return undefined;
+  return args[index].includes("=") ? args[index].slice(name.length + 1) : args[index + 1];
+}
+
+function newHub(role, log, options = {}) {
+  return new Hub({ role, ports: portsFromEnv(), extensionWaitMs: extensionWaitFromEnv(), log, ...options });
 }
 
 /** Closes `hub` (and anything extra) on SIGINT/SIGTERM, then exits. */
@@ -66,11 +76,22 @@ function exitOnSignals(hub, extra = () => {}) {
 
 // ---------------------------------------------------------------- mcp / serve
 
-async function mcp() {
+// `--pin-key` / `--lock-tab` are set by the bridge itself when it launches an agent for a panel chat:
+// that agent may only use the browser (and tab) the chat came from.
+async function mcp(args) {
   const log = (line) => console.error(`[perso-xxl] ${line}`);
-  const hub = newHub("mcp", log);
+  const pinKeyId = flagValue(args, "--pin-key") ?? null;
+  const lockTab = flagValue(args, "--lock-tab");
+  const lockTabId = lockTab === undefined ? null : Number(lockTab);
+  if (lockTabId !== null && !Number.isInteger(lockTabId)) {
+    console.error(`--lock-tab needs a tab id, got "${lockTab}".`);
+    process.exitCode = 2;
+    return;
+  }
+  const hub = newHub("mcp", log, { pinKeyId, lockTabId });
   // An agent-launched bridge can also serve the in-browser chat, so the user needn't run `serve` too.
-  const agents = attachLocalAgents(hub);
+  // A tab-locked one belongs to a single chat and never launches agents itself.
+  const agents = lockTabId === null ? attachLocalAgents(hub) : { cancelAll() {} };
   const shutdown = exitOnSignals(hub, agents.cancelAll);
   let startError = null;
   try {
@@ -103,10 +124,6 @@ async function serve() {
 }
 
 // ---------------------------------------------------------------------- setup
-
-function run(command, args, options = {}) {
-  return spawnSync(command, args, { encoding: "utf8", ...options });
-}
 
 function codexConfigPath() {
   return join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
@@ -141,19 +158,69 @@ const SETUP_TARGETS = [
   },
 ];
 
+const PAIR_HINT = `npx -y ${PACKAGE_SPEC} pair <code>`;
+
+async function pair(args) {
+  const code = args.find((arg) => !arg.startsWith("--") && arg !== flagValue(args, "--label"));
+  if (!code) {
+    console.error(`Usage: ${PAIR_HINT} [--label name]\nThe code is in the browser: Perso XXL settings, "Use from your AI agent".`);
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    const { keyId, label, file } = await addPairing(code, { label: flagValue(args, "--label") });
+    console.log(`Paired with "${label}" (key ${keyId}). The secret is stored in ${file}.\nThe extension connects within about 30 seconds; open your browser if it is closed.`);
+  } catch (err) {
+    console.error(err.message);
+    process.exitCode = 1;
+  }
+}
+
+/** Pairing as part of setup. Returns false when the user gave a code that cannot be used. */
+async function setupPairing(args, rl) {
+  let code = flagValue(args, "--pair");
+  if (code === undefined) {
+    const paired = Object.keys(readPairings()).length;
+    if (paired) {
+      console.log(`- Pairing: already paired with ${paired} browser${paired === 1 ? "" : "s"}. To add another, run ${PAIR_HINT}`);
+      return true;
+    }
+    if (!rl) {
+      console.log(`- Pairing: not paired with a browser yet. Run ${PAIR_HINT}`);
+      return true;
+    }
+    code = (await rl.question('- Pairing: paste the pairing code from the extension settings ("Use from your AI agent"), or press Enter to skip: ')).trim();
+    if (!code) {
+      console.log(`  Skipped. Pair later with: ${PAIR_HINT}`);
+      return true;
+    }
+  }
+  try {
+    const { keyId, label } = await addPairing(code);
+    console.log(`- Pairing: paired with "${label}" (key ${keyId}).`);
+    return true;
+  } catch (err) {
+    console.log(`- Pairing failed. ${err.message}`);
+    process.exitCode = 1;
+    return false;
+  }
+}
+
 async function setup(args) {
   const yes = args.includes("--yes") || args.includes("-y");
   const rl = yes ? null : createInterface({ input: process.stdin, output: process.stdout });
 
+  if (!(await setupPairing(args, rl))) return rl?.close();
+
   let found = 0;
   for (const target of SETUP_TARGETS) {
-    const bin = findOnPath(target.name);
-    if (!bin) {
+    const agent = resolveCommand(target.name);
+    if (!agent) {
       console.log(`- ${target.label}: not found on PATH, skipping.`);
       continue;
     }
     found++;
-    if (run(bin, ["mcp", "get", SERVER_NAME]).status === 0) {
+    if (runCommand(agent, ["mcp", "get", SERVER_NAME]).status === 0) {
       console.log(`- ${target.label}: Perso XXL is already registered, skipping.`);
       continue;
     }
@@ -162,7 +229,7 @@ async function setup(args) {
       console.log("  Skipped.");
       continue;
     }
-    const result = run(bin, target.add, { stdio: "inherit" });
+    const result = runCommand(agent, target.add, { stdio: "inherit" });
     if (result.status !== 0) {
       console.log(`  Failed (exit ${result.status}).`);
       process.exitCode = 1;
@@ -196,8 +263,15 @@ async function doctor() {
   console.log(`Bridge ${BRIDGE_VERSION}`);
 
   for (const name of ["claude", "codex"]) {
-    console.log(`${name}: ${findOnPath(name) ? agentVersion(name) : "not found on PATH"}`);
+    console.log(`${name}: ${resolveCommand(name) ? agentVersion(name) : "not found on PATH"}`);
   }
+
+  const pairings = Object.entries(readPairings());
+  console.log(
+    pairings.length
+      ? `Pairing: ${pairings.map(([keyId, { label }]) => `"${label}" (key ${keyId})`).join(", ")} in ${pairingFilePath()}`
+      : `Pairing: not paired with any browser yet. Run ${PAIR_HINT} (code: extension settings, "Use from your AI agent")`,
+  );
 
   const ports = portsFromEnv();
   const busy = (await Promise.all(ports.map(async (p) => ((await portIsBusy(p)) ? p : null)))).filter(Boolean);
@@ -213,13 +287,18 @@ async function doctor() {
     return;
   }
   console.log(`Waiting up to ${DOCTOR_WAIT_MS / 1000}s for the browser extension on port ${port} (open your browser)...`);
-  const ext = await new Promise((resolve) => {
-    hub.once("extension", resolve);
-    setTimeout(() => resolve(null), DOCTOR_WAIT_MS).unref();
+  const outcome = await new Promise((resolve) => {
+    hub.once("extension", (ext) => resolve({ ext }));
+    hub.once("unpaired", () => resolve({ unpaired: true }));
+    setTimeout(() => resolve({}), DOCTOR_WAIT_MS).unref();
   });
   await hub.close();
-  if (ext) {
-    console.log(`Extension connected (${ext.info.browser ?? "unknown browser"}, v${ext.info.extensionVersion ?? "?"}). All good.`);
+  if (outcome.ext) {
+    const { info } = outcome.ext;
+    console.log(`Extension connected and paired (${info.browser ?? "unknown browser"}, v${info.extensionVersion ?? "?"}). All good.`);
+  } else if (outcome.unpaired) {
+    console.log(`An extension found this helper but is not paired with it. In the browser: Perso XXL settings, "Use from your AI agent", copy the command and run it.`);
+    process.exitCode = 1;
   } else {
     console.log("No extension connected. Check that Perso XXL is installed and enabled, and that the browser is open.");
     process.exitCode = 1;

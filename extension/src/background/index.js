@@ -2,12 +2,15 @@
 // Listeners are registered synchronously at top level so a restarted worker handles the event that woke it.
 
 import { AGENT_PORT, RPC } from "../common/messages.js";
+import { formatPairCode } from "../../../shared/pairing.js";
+import { createPairingStore } from "../common/pairing.js";
 import { isConfigured } from "../common/providers.js";
 import { createStore } from "../common/storage.js";
 import { createAgentRunner } from "./agent-runner.js";
 import { createBridgeClient } from "./bridge-client.js";
 import { createDispatcher } from "./dispatcher.js";
 import { createHistory } from "./history.js";
+import { listenForStoreWrites } from "./store-writes.js";
 import { createTabMessenger, isWebUrl } from "./tab-messaging.js";
 
 const RESCAN_ALARM = "pxxl-rescan";
@@ -20,12 +23,16 @@ const store = createStore();
 const dispatcher = createDispatcher({ browser: chrome, store });
 const messenger = createTabMessenger(chrome);
 const history = createHistory();
+const pairing = createPairingStore();
 const bridges = createBridgeClient({
   dispatcher,
+  pairing,
   extensionVersion: manifest.version,
   browserName: globalThis.browser?.runtime?.getBrowserInfo ? "firefox" : "chrome",
 });
 const runner = createAgentRunner({ store, history, dispatcher, bridges });
+
+listenForStoreWrites(store);
 
 const scanBriefly = () => Promise.race([bridges.scan(), new Promise((resolve) => setTimeout(resolve, SCAN_WAIT_MS))]);
 
@@ -75,7 +82,8 @@ chrome.tabs.onUpdated.addListener((_tabId, change) => {
 });
 chrome.windows.onFocusChanged.addListener(scanOnActivity);
 
-const bridgeStatus = () => ({ bridges: bridges.status() });
+const bridgeStatus = () => ({ bridges: bridges.status(), unpaired: bridges.isUnpaired() });
+const pairingInfo = ({ secret, keyId }) => ({ code: formatPairCode(secret), keyId });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   switch (message?.type) {
@@ -91,6 +99,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case RPC.BRIDGE_STATUS:
       sendResponse(bridgeStatus());
       return false;
+    // The secret is for the settings page only, never for content scripts (whose sender.url is a website).
+    case RPC.PAIRING_GET:
+      if (!sender.url?.startsWith(chrome.runtime.getURL(""))) return false;
+      pairing.get().then((current) => sendResponse(pairingInfo(current)));
+      return true;
+    case RPC.PAIRING_RESET:
+      if (!sender.url?.startsWith(chrome.runtime.getURL(""))) return false;
+      pairing.rotate().then(async (current) => {
+        await bridges.reconnectAll();
+        sendResponse(pairingInfo(current));
+      });
+      return true;
     case RPC.CLEAR_CHAT:
       if (sender.tab) history.clear(sender.tab.id);
       return false;

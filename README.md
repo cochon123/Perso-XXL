@@ -37,11 +37,14 @@ Pick **one** of these. You can mix them.
 If you already pay for Claude or ChatGPT, this costs nothing extra: your agent does the thinking,
 Perso XXL gives it hands in your browser.
 
+Open the Perso XXL settings, go to **Use from your AI agent**, copy the command and paste it in a terminal. It looks like this:
+
 ```sh
-npx -y github:cochon123/Perso-XXL setup
+npx -y github:cochon123/Perso-XXL setup --pair <code from the extension settings>
 ```
 
-That registers Perso XXL in Claude Code and Codex (whichever you have). Then just ask your agent:
+That pairs your browser with this computer (once; the code is a private key, don't share it) and registers
+Perso XXL in Claude Code and Codex (whichever you have). Then just ask your agent:
 
 > make my YouTube home page less distracting
 
@@ -49,6 +52,8 @@ It reads the page, previews a change, checks it with a screenshot, and saves it.
 Needs [Node.js](https://nodejs.org) 20+. Keep the browser open.
 
 <details><summary>Manual setup / other agents</summary>
+
+Pair your browser once with `npx -y github:cochon123/Perso-XXL pair <code from the extension settings>`, then:
 
 ```sh
 claude mcp add --scope user perso-xxl -- npx -y github:cochon123/Perso-XXL mcp
@@ -71,7 +76,7 @@ The panel's **◎** button lets you point at an element ("make *this* bigger").
 In the extension settings, choose what does the thinking:
 
 - **Your Claude Code or Codex**: uses your existing subscription through the official CLI.
-  Run `npx -y github:cochon123/Perso-XXL serve` and leave it running (or just have an agent session open that uses Perso XXL).
+  Pair once (see above), then run `npx -y github:cochon123/Perso-XXL serve` and leave it running (or just have an agent session open that uses Perso XXL).
 - **An API key**: OpenRouter, OpenAI, Google Gemini, or any OpenAI-compatible endpoint.
   The default model (GPT-6 Luna) costs a fraction of a cent per change.
 
@@ -87,8 +92,11 @@ The settings page lists everything, per site, with export/import.
   `javascript:` links are rejected.
 - **Your subscriptions stay yours.** Perso XXL never reads or copies Claude/ChatGPT login tokens;
   it only runs the official `claude` / `codex` programs, the same way you would in a terminal.
-- **Only this computer can drive your browser.** The local bridge listens on `127.0.0.1` and refuses
-  any connection that doesn't come from a browser extension, so websites can't use it.
+- **Only this computer can drive your browser.** The local bridge listens on `127.0.0.1`, refuses
+  connections that don't come from a browser extension, and only talks to an extension that proves it holds the
+  pairing code you copied from the settings (and the extension checks the same of the bridge), so other
+  extensions or programs can't use it or pose as it. Agent runs started from the chat panel can only use the tab you are on,
+  and the Claude Code / Codex they launch get only Perso XXL's tools.
 - **API keys stay in your browser** and are only sent to the provider you picked. No analytics.
 
 ## How it works
@@ -101,7 +109,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```sh
 npm install
-npm run build          # dist/chrome and dist/firefox (load unpacked from there)
+npm run bundle         # dist/chrome and dist/firefox (load unpacked from there)
 npm test               # unit tests (vitest + happy-dom)
 npm run e2e            # real Chromium + extension + bridge (+ 2 Claude Code runs; --skip-agent to skip)
 OPENROUTER_API_KEY=… npm run e2e:byok   # the in-panel API-key agent against a real model

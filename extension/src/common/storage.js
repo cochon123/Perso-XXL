@@ -2,13 +2,26 @@
 // The area is injected so the logic can be tested without a browser.
 
 import { hostMatches, newModificationId, validateModification } from "../../../shared/modification.js";
+import { RPC } from "./messages.js";
 
 const MODIFICATIONS = "modifications";
 const SETTINGS = "settings";
 /** Fields owned by storage; whatever the caller sends for them is ignored. */
 const MANAGED_FIELDS = ["id", "enabled", "createdAt", "updatedAt"];
 
-export const DEFAULT_SETTINGS = Object.freeze({ provider: "", baseUrl: "", apiKey: "", model: "" });
+/** What a fresh install shows and uses until the user picks something else. */
+export const DEFAULT_PROVIDER = "openrouter";
+export const DEFAULT_SETTINGS = Object.freeze({ provider: DEFAULT_PROVIDER, baseUrl: "", apiKey: "", model: "" });
+
+/** The one place that turns stored settings into effective ones, so every context agrees on the provider. */
+const withDefaults = (stored) => {
+  const settings = { ...DEFAULT_SETTINGS, ...stored };
+  if (!settings.provider) settings.provider = DEFAULT_PROVIDER;
+  return settings;
+};
+
+/** Store methods that write. Only the background runs them (see createStoreClient). */
+export const WRITE_METHODS = Object.freeze(["saveSettings", "setEnabled", "remove", "importAll"]);
 
 export function formatErrors(errors) {
   return errors.map((e) => (typeof e === "string" ? e : (e?.message ?? JSON.stringify(e)))).join("; ");
@@ -49,13 +62,16 @@ export function createStore({
 
   return {
     async getSettings() {
-      return { ...DEFAULT_SETTINGS, ...(await area.get(SETTINGS))[SETTINGS] };
+      return withDefaults((await area.get(SETTINGS))[SETTINGS]);
     },
 
-    async saveSettings(patch) {
-      const settings = { ...(await this.getSettings()), ...patch };
-      await area.set({ [SETTINGS]: settings });
-      return settings;
+    /** Merge `patch` into the stored settings. */
+    saveSettings(patch) {
+      return exclusive(async () => {
+        const settings = { ...withDefaults((await area.get(SETTINGS))[SETTINGS]), ...patch };
+        await area.set({ [SETTINGS]: settings });
+        return settings;
+      });
     },
 
     /** Saved modifications, oldest first; `host` keeps those whose scope matches that hostname. */
@@ -136,10 +152,29 @@ export function createStore({
     /** Call `callback(settings)` whenever settings change. Returns an unsubscribe. */
     watchSettings(callback) {
       const listener = (changes, areaName) => {
-        if (areaName === "local" && changes[SETTINGS]) callback({ ...DEFAULT_SETTINGS, ...changes[SETTINGS].newValue });
+        if (areaName === "local" && changes[SETTINGS]) callback(withDefaults(changes[SETTINGS].newValue));
       };
       onChanged.addListener(listener);
       return () => onChanged.removeListener(listener);
     },
   };
+}
+
+/**
+ * The store as seen from the options page and the panel: reads go straight to storage, every write is
+ * a message to the background, which owns the storage lock. (A write from each context would replace
+ * the whole `modifications` object and lose concurrent changes made elsewhere.)
+ */
+export function createStoreClient({
+  sendMessage = (message) => globalThis.chrome.runtime.sendMessage(message),
+  ...storeOptions
+} = {}) {
+  const store = createStore(storeOptions);
+  const write = (method) => async (...args) => {
+    const reply = await sendMessage({ type: RPC.STORE_WRITE, method, args });
+    if (!reply || reply.error) throw new Error(reply?.error ?? "The Perso XXL background did not answer.");
+    return reply.result;
+  };
+  const { getSettings, list, get, watch, watchSettings } = store;
+  return { getSettings, list, get, watch, watchSettings, ...Object.fromEntries(WRITE_METHODS.map((m) => [m, write(m)])) };
 }

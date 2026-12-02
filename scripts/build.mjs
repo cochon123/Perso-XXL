@@ -29,7 +29,9 @@ function manifestFor(target, base) {
       gecko: {
         id: FIREFOX_ID,
         strict_min_version: "140.0",
-        data_collection_permissions: { required: ["none"] },
+        // The extension itself collects nothing. In API-key mode the user's chosen provider receives page
+        // text, screenshots and tab addresses, so those are declared as optional (asked for in settings).
+        data_collection_permissions: { required: ["none"], optional: ["websiteContent", "browsingActivity"] },
       },
     };
   }
@@ -52,7 +54,7 @@ async function buildTarget(target, base) {
     outdir: out,
     bundle: true,
     format: "iife",
-    target: target === "firefox" ? "firefox128" : "chrome116",
+    target: target === "firefox" ? "firefox128" : "chrome120",
     loader: { ".css": "text" },
     legalComments: "none",
     logLevel: "warning",

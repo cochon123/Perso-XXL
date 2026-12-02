@@ -20,7 +20,7 @@ jobs:
       - run: npm test
       - name: Check the tag matches package.json
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
-      - run: npm run build:zip
+      - run: npm run bundle:zip
 
       - name: Sign the Firefox build (unlisted, only when AMO secrets are set)
         env:
