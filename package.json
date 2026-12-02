@@ -21,7 +21,8 @@
     "test": "vitest run",
     "bridge": "node bridge/cli.js",
     "e2e": "node tests/e2e/run.mjs",
-    "e2e:byok": "node tests/e2e/byok.mjs"
+    "e2e:byok": "node tests/e2e/byok.mjs",
+    "e2e:firefox": "node tests/e2e/firefox.mjs"
   },
   "repository": {
     "type": "git",

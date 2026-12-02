@@ -38,18 +38,18 @@ function manifestFor(target, base) {
   return manifest;
 }
 
-const BUNDLES = ["background.js", "content.js", "options/options.js"];
-
 async function buildTarget(target, base) {
   const out = path.join(dist, target);
   await rm(out, { recursive: true, force: true });
   await mkdir(path.join(out, "options"), { recursive: true });
+  await mkdir(path.join(out, "panel"), { recursive: true });
 
   await build({
     entryPoints: {
       background: path.join(src, "src/background/index.js"),
       content: path.join(src, "src/content/index.js"),
       "options/options": path.join(src, "src/options/options.js"),
+      "panel/panel": path.join(src, "src/panel/panel.js"),
     },
     outdir: out,
     bundle: true,
@@ -63,6 +63,9 @@ async function buildTarget(target, base) {
   await cp(path.join(src, "assets"), path.join(out, "assets"), { recursive: true });
   for (const file of ["options.html", "options.css"]) {
     await cp(path.join(src, "src/options", file), path.join(out, "options", file));
+  }
+  for (const file of ["panel.html", "panel.css"]) {
+    await cp(path.join(src, "src/panel", file), path.join(out, "panel", file));
   }
   await writeFile(path.join(out, "manifest.json"), `${JSON.stringify(manifestFor(target, base), null, 2)}\n`);
   return out;

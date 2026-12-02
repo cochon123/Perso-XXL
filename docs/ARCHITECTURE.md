@@ -17,19 +17,26 @@ There are two ways to drive it, and both use the **same tool surface**:
 
 ```
  Claude Code / Codex / …                         Browser
- ┌──────────────────────┐   stdio MCP   ┌──────────────┐  WebSocket  ┌────────────────────────────┐
+ ┌──────────────────────┐   stdio MCP   ┌──────────────┐  WebSocket  ┌─────────────────────────────┐
  │ agent                │ ────────────▶ │ bridge       │ ◀─────────▶ │ extension background        │
  └──────────────────────┘               │ (node, local)│ 127.0.0.1   │  ├ tool dispatcher          │
                                         └──────────────┘ :47820-829  │  ├ storage (modifications)  │
                                                                      │  ├ BYOK agent loop          │
-                                                                     │  └ screenshots              │
-                                                                     │        │ runtime messages   │
-                                                                     │  content script (per tab)  │
-                                                                     │  ├ engine (apply/revert)   │
-                                                                     │  ├ snapshot (read/find)    │
-                                                                     │  ├ picker                  │
-                                                                     │  └ chat panel (shadow DOM) │
-                                                                     └────────────────────────────┘
+                                                                     │  ├ screenshots              │
+                                                                     │  └ panel relay              │
+                                                                     └───┬──────────────────▲──────┘
+                                                      tabs.sendMessage   │                  │ runtime messages,
+                                                                         ▼                  │ agent port
+   ┌─ web page (per tab) ───────────────────────────────────────────┐     │                  │
+   │ content script                                                 │     │                  │
+   │  ├ engine (apply/revert), snapshot (read/find), picker         │     │                  │
+   │  └ panel frame: <pxxl-ui> closed shadow root ──┐               │     │                  │
+   │       drag, open/close, position               ▼ iframe        │     │                  │
+   │                        ┌─────────────────────────────────────┐ │     │                  │
+   │  page scripts: no      │ panel page (chrome-extension://…)   ├─┼─────┴──────────────────┘
+   │  access to this ──▶    │ chat, tool activity, "This page"    │ │
+   │                        └─────────────────────────────────────┘ │
+   └────────────────────────────────────────────────────────────────┘
 ```
 
 ## Repository layout
@@ -45,7 +52,8 @@ bridge/                 node CLI: `perso-xxl mcp | serve | doctor | setup | pair
 extension/              MV3 extension source (Chrome + Firefox from one tree)
   manifest.json         base manifest (Chrome flavour); build derives the Firefox one
   src/background/       service worker / event page
-  src/content/          content script (engine, snapshot, picker, panel)
+  src/content/          content script (engine, snapshot, picker, panel frame)
+  src/panel/            the chat panel UI: an extension page shown in an iframe by the content script
   src/options/          settings + modifications dashboard
   assets/               logo, font, icons
 scripts/build.mjs       esbuild → dist/chrome, dist/firefox (+ zips with --zip)
@@ -103,6 +111,40 @@ Safety limits (enforced in `shared/modification.js` and again by the engine):
 - `setAttribute` allow-list: `title, alt, placeholder, aria-label, href, src, target, rel, class, lang, dir`;
   `href` must be `http(s):`, relative, or `#…`; `src` must be `https:` or `data:image/…`.
 - `insert` HTML is sanitized by an allow-list (see `extension/src/content/sanitize.js`).
+
+## Chat panel
+
+The panel is split in two so that a website can never observe what the user types into it. Keyboard events from
+inside a shadow root are composed and reach a page's capture listeners on `window`/`document`, so the UI cannot
+live in the page's DOM tree at all, not even in a closed shadow root.
+
+- **Panel page** (`extension/src/panel/`, `panel.html`, listed in `web_accessible_resources` for http/https pages).
+  An extension-origin page: the conversation, composer, tool activity, setup card, provider status and the
+  "This page" list (toggle/delete). It uses `chrome.runtime`/`chrome.storage` directly: the same `PANEL_OPENED`,
+  `CLEAR_CHAT`, `STORE_WRITE` messages and the `pxxl:agent` port as before. The agent port is opened from this iframe,
+  and `port.sender.tab` (set for extension frames inside a tab in Chrome and Firefox) tells the background which
+  tab the chat belongs to.
+- **Panel frame** (`extension/src/content/panel-host.js`). A `<pxxl-ui data-pxxl-ui>` host with a closed shadow
+  root that holds only the iframe, a drag strip over the title, and a fallback notice. It owns position, size,
+  open/close (Alt+Shift+P, toolbar button, Escape or close inside the panel) and drag. It also keeps the
+  element picker (it must run in the page) and the list of picked elements.
+- **Messages** (`common/messages.js`). Never `window.postMessage`: pages can post messages too.
+  - panel → content script: `PANEL_READY`, `PANEL_CLOSE`, `PICKER_START`, `PICKER_REMOVE`. Content scripts cannot
+    receive `runtime.sendMessage`, so these go to the background (`background/panel-relay.js`), which accepts them
+    only from the panel page inside a tab frame (`sender.tab`, `frameId > 0`, `sender.url` = panel page) and forwards
+    them to frame 0 of that same tab with `tabs.sendMessage`.
+  - content script → panel: `PAGE_STATE {open, url, chips}` via `runtime.sendMessage`, which reaches every extension
+    page; the panel ignores it unless `sender.tab.id` is its own tab, `sender.frameId` is 0 and `sender.id` is this
+    extension. Sent when the panel opens/closes, on URL changes, when picks change, and in reply to `PANEL_READY`.
+- **Picker flow.** Pick button → `PICKER_START` → the content script hides the frame and starts the picker → each
+  pick becomes `{id, label}` in `PAGE_STATE.chips` → the panel renders chips; `get_user_selection` reads the real
+  elements held by the content script; removing a chip sends `PICKER_REMOVE {id}`.
+- **Hostile pages.** The iframe is in a shadow tree, so it is not in `window.frames` and the page has no handle on it;
+  as defence in depth, a second `load` event on the iframe (something navigated it) makes the content script discard
+  and rebuild it. If the panel page never reports `PANEL_READY` within 5 s (for example a site's CSP blocked the
+  frame), the frame shows a short notice with a button to the settings page instead of an empty box.
+- **Page CSP.** Chrome does not apply a page's `frame-src`/`default-src` to extension frames (verified with
+  `default-src 'none'; frame-src 'none'`). Firefox has not been verified; the fallback notice covers it.
 
 ## Tools
 

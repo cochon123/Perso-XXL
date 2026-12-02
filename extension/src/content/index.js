@@ -1,4 +1,4 @@
-// Content script entry: wires the engine, saved modifications, content tools and the panel together.
+// Content script entry: wires the engine, saved modifications, content tools and the panel frame together.
 // Runs at document_start so saved CSS lands before first paint; anything needing <body> waits.
 
 import { scopeMatches, validateModification } from "../../../shared/modification.js";
@@ -6,7 +6,7 @@ import { errorResult, textResult, untrusted } from "../../../shared/tools.js";
 import { RPC } from "../common/messages.js";
 import { createStoreClient, formatErrors } from "../common/storage.js";
 import { createEngine } from "./engine.js";
-import { createPanel } from "./panel.js";
+import { createPanelHost } from "./panel-host.js";
 import { describeReport } from "./report-text.js";
 import { describeElement, findElements, readPage } from "./snapshot.js";
 
@@ -30,7 +30,7 @@ function start() {
   store.list({ host: hostname }).then((mods) => engine.setModifications(mods));
   store.watch((mods) => engine.setModifications(mods), { host: hostname });
 
-  const panel = createPanel({ store });
+  const panel = createPanelHost();
 
   // A preview belongs to the page it was made on; a page restored from the back/forward cache must not keep it.
   window.addEventListener("pagehide", () => engine.setPreview(null));
@@ -87,8 +87,9 @@ function start() {
       runContentTool(message).then(sendResponse);
       return true;
     }
-    if (message?.type === RPC.TOGGLE_PANEL) {
-      domReady.then(() => panel.toggle());
+    // Show/hide, and what the panel page asked for through the background (picker, close, ready).
+    if (message?.type?.startsWith("pxxl:")) {
+      domReady.then(() => panel.handle(message));
       sendResponse({ ok: true });
     }
     return false;

@@ -3,7 +3,7 @@
 // Design: the set of active modifications (saved ones whose scope matches this
 // page, plus an optional preview) is applied from scratch whenever it changes:
 // revert everything via the undo log, then re-apply. A MutationObserver re-runs
-// only the rules (CSS lives in <style> elements and needs no help), throttled.
+// only the rules (CSS lives in adopted stylesheets and needs no help), throttled.
 // Every rule remembers the elements it changed (making effects idempotent) and, on
 // each run, takes its effect off elements that stopped matching: feeds recycle nodes.
 
@@ -17,6 +17,7 @@ import {
   validateModification,
 } from "../../../shared/modification.js";
 import { sanitizeHtml } from "./sanitize.js";
+import { attachStylesheet } from "./stylesheet.js";
 
 const OWNER_ATTR = "data-pxxl-owner";
 const OWNED = `[${OWNER_ATTR}]`;
@@ -120,7 +121,7 @@ export function createEngine({ document, window }) {
   function revertAll() {
     for (let i = undoLog.length - 1; i >= 0; i--) release(undoLog[i]);
     undoLog = [];
-    for (const entry of active) entry.styleEl?.remove();
+    for (const entry of active) entry.sheet?.detach();
     active = [];
   }
 
@@ -286,16 +287,12 @@ export function createEngine({ document, window }) {
   function applyCss(entry) {
     const root = document.documentElement;
     if (!entry.mod.css || !root) return;
-    entry.styleEl = document.createElement("style");
-    entry.styleEl.setAttribute("data-pxxl", entry.id);
-    entry.styleEl.textContent = entry.mod.css;
-    root.appendChild(entry.styleEl);
+    entry.sheet = attachStylesheet(document, entry.mod.css, { label: entry.id });
   }
 
   function runAllRules() {
     for (const entry of active) {
-      // Some sites strip foreign nodes from <html> when they re-render; put our stylesheet back.
-      if (entry.styleEl && !entry.styleEl.isConnected) document.documentElement?.appendChild(entry.styleEl);
+      entry.sheet?.ensure();
       for (const state of entry.rules) runRule(entry, state);
     }
     undoLog = undoLog.filter((record) => !record.done);
@@ -339,7 +336,7 @@ export function createEngine({ document, window }) {
       id: source.id,
       mod: source.mod,
       warnings: source.warnings,
-      styleEl: null,
+      sheet: null,
       rules: (source.mod.rules ?? []).map((rule, i) => createRuleState(rule, i, source.id)),
     }));
     active.forEach(applyCss);
@@ -353,7 +350,7 @@ export function createEngine({ document, window }) {
     const report = {
       id: entry.id,
       title: entry.mod.title,
-      cssApplied: Boolean(entry.styleEl),
+      cssApplied: Boolean(entry.sheet),
       rules: entry.rules.map((s) => ({
         index: s.index,
         action: s.rule.action,

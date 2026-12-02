@@ -1,0 +1,29 @@
+// The chat panel is an extension page inside an iframe in the web page; the element picker and the panel's
+// frame live in the content script of that tab. Content scripts cannot be reached with runtime.sendMessage, so
+// the panel's requests for them go through here. Only the panel page of a tab is relayed, and only to that tab.
+
+import { RPC } from "../common/messages.js";
+
+export const PANEL_PAGE = "panel/panel.html";
+
+/** Messages from the panel to its tab's content script. */
+const FORWARDED = new Set([RPC.PANEL_READY, RPC.PANEL_CLOSE, RPC.PICKER_START, RPC.PICKER_REMOVE]);
+
+/** True when `sender` is our panel page running in a (sub)frame of a tab. */
+export const isPanelSender = (sender, panelUrl) =>
+  Boolean(sender?.tab) && sender.frameId > 0 && typeof sender.url === "string" && sender.url.startsWith(panelUrl);
+
+export function createPanelRelay({ tabs, panelUrl }) {
+  return {
+    /** Forward a panel request to the content script of the sender's tab. Returns whether it was one. */
+    handle(message, sender) {
+      if (!FORWARDED.has(message?.type) || !isPanelSender(sender, panelUrl)) return false;
+      const forwarded = { type: message.type };
+      if (Number.isInteger(message.id)) forwarded.id = message.id;
+      tabs.sendMessage(sender.tab.id, forwarded, { frameId: 0 }).catch(() => {});
+      return true;
+    },
+    /** The tab the panel is in, as the panel needs it, or null. */
+    tabOf: (sender) => (isPanelSender(sender, panelUrl) ? { id: sender.tab.id, url: sender.tab.url ?? "" } : null),
+  };
+}

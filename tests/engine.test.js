@@ -15,6 +15,8 @@ const FEED = `
 
 const wait = (ms = SCAN_WAIT_MS) => new Promise((r) => setTimeout(r, ms));
 const html = () => document.documentElement.outerHTML;
+/** CSS text of each stylesheet the engine adopted, in order. */
+const sheets = () => document.adoptedStyleSheets.map((s) => [...s.cssRules].map((r) => r.cssText).join(" "));
 const visible = (sel) => [...document.querySelectorAll(sel)].filter((e) => e.style.display !== "none");
 const mod = (extra = {}) => ({ id: "m1", title: "T", scope: { host: "example.com" }, ...extra });
 
@@ -29,46 +31,54 @@ beforeEach(() => {
 afterEach(() => engine.destroy());
 
 describe("css", () => {
-  it("injects one style element per modification under <html> and removes it again", () => {
+  it("adopts one stylesheet per modification (immune to page CSP) and removes it again", () => {
     const before = html();
     engine.setModifications([mod({ css: ".card { color: red }" }), mod({ id: "m2", css: "aside { color: red }" })]);
-    const styles = [...document.documentElement.querySelectorAll("style[data-pxxl]")];
-    expect(styles.map((s) => s.getAttribute("data-pxxl"))).toEqual(["m1", "m2"]);
-    expect(styles[0].parentNode).toBe(document.documentElement);
+    expect(sheets()).toHaveLength(2);
+    expect(sheets()[0]).toContain(".card");
+    expect(sheets()[1]).toContain("aside");
     expect(engine.report("m1").cssApplied).toBe(true);
     engine.setModifications([]);
+    expect(sheets()).toHaveLength(0);
     expect(html()).toBe(before);
+  });
+
+  it("re-adopts its stylesheet when the page replaces document.adoptedStyleSheets", async () => {
+    engine.setModifications([mod({ css: ".card { color: red }", rules: [{ action: "hide", selector: "#foot" }] })]);
+    document.adoptedStyleSheets = [];
+    document.getElementById("app").append(document.createElement("p")); // any mutation triggers a scan
+    await wait();
+    expect(sheets()).toHaveLength(1);
   });
 
   it("works before <head> exists", () => {
     document.head.remove();
     engine.setModifications([mod({ css: "a{color:red}" })]);
-    expect(document.querySelector("style[data-pxxl=m1]")).not.toBeNull();
+    expect(document.adoptedStyleSheets.length).toBe(1);
   });
 
   it("filters by scope and enabled flag", () => {
     engine.setModifications([
-      mod({ css: "a{}" }),
-      mod({ id: "other-host", scope: { host: "other.com" }, css: "a{}" }),
-      mod({ id: "other-path", scope: { host: "example.com", paths: ["/watch*"] }, css: "a{}" }),
-      mod({ id: "feed-path", scope: { host: "*.example.com", paths: ["/feed"] }, css: "a{}" }),
-      mod({ id: "off", enabled: false, css: "a{}" }),
+      mod({ css: "a.m1{}" }),
+      mod({ id: "other-host", scope: { host: "other.com" }, css: "a.other-host{}" }),
+      mod({ id: "other-path", scope: { host: "example.com", paths: ["/watch*"] }, css: "a.other-path{}" }),
+      mod({ id: "feed-path", scope: { host: "*.example.com", paths: ["/feed"] }, css: "a.feed-path{}" }),
+      mod({ id: "off", enabled: false, css: "a.off{}" }),
     ]);
-    const ids = [...document.querySelectorAll("style[data-pxxl]")].map((s) => s.getAttribute("data-pxxl"));
-    expect(ids).toEqual(["m1", "feed-path"]);
+    expect(sheets().map((css) => css.split(" ")[0])).toEqual(["a.m1", "a.feed-path"]);
   });
 
   it("refresh re-evaluates scopes after SPA navigation", () => {
     engine.setModifications([mod({ scope: { host: "example.com", paths: ["/watch*"] }, css: "a{}" })]);
-    expect(document.querySelector("style[data-pxxl]")).toBeNull();
+    expect(sheets()).toHaveLength(0);
     window.happyDOM.setURL("https://example.com/watch?v=1");
     engine.refresh();
-    expect(document.querySelector("style[data-pxxl]")).not.toBeNull();
+    expect(sheets()).toHaveLength(1);
   });
 
   it("skips invalid saved modifications and reports why", () => {
     engine.setModifications([{ id: "bad", title: "Bad", scope: { host: "example.com" }, css: "@import 'x';" }, mod({ css: "a{}" })]);
-    expect(document.querySelectorAll("style[data-pxxl]")).toHaveLength(1);
+    expect(sheets()).toHaveLength(1);
     expect(engine.report("bad").errors[0]).toContain("@import");
   });
 });
@@ -233,7 +243,7 @@ describe("mutations", () => {
     await wait();
     expect(document.getElementById("c4").style.display).toBe("none");
     expect(document.getElementById("c5").style.display).toBe("");
-    expect(document.querySelectorAll("style[data-pxxl]")).toHaveLength(1);
+    expect(sheets()).toHaveLength(1);
   });
 
   it("applies when text arrives after the element", async () => {
@@ -291,12 +301,12 @@ describe("preview", () => {
     engine.setModifications([mod({ rules: [{ action: "hide", selector: "aside" }] })]);
     const first = engine.setPreview(mod({ id: undefined, css: ".card{color:red}" }));
     expect(first).toMatchObject({ id: "preview", cssApplied: true });
-    expect(document.querySelector("style[data-pxxl=preview]")).not.toBeNull();
+    expect(document.adoptedStyleSheets.length).toBeGreaterThan(0);
     expect(document.getElementById("side").style.display).toBe("none");
 
     const second = engine.setPreview(mod({ id: undefined, rules: [{ action: "hide", selector: "#foot" }] }));
     expect(second.rules[0].matched).toBe(1);
-    expect(document.querySelector("style[data-pxxl=preview]")).toBeNull();
+    expect(document.adoptedStyleSheets.length).toBe(0);
     expect(document.getElementById("foot").style.display).toBe("none");
     expect(document.getElementById("side").style.display).toBe("none");
 
@@ -309,7 +319,7 @@ describe("preview", () => {
     engine.setPreview(mod({ css: "a{}" }));
     const report = engine.setPreview({ title: "x", scope: { host: "example.com" }, rules: [{ action: "move", selector: "a", position: "after" }] });
     expect(report.errors.join()).toContain("rules[0]: action 'move' needs `to`");
-    expect(document.querySelector("style[data-pxxl]")).toBeNull();
+    expect(sheets()).toHaveLength(0);
     expect(engine.report("preview")).toBeNull();
   });
 
@@ -331,7 +341,7 @@ describe("preview lifetime", () => {
     engine.setModifications([mod({ rules: [{ action: "hide", selector: "aside" }] })]);
     engine.setPreview(mod({ id: undefined, css: ".card{color:red}" }));
     engine.refresh();
-    expect(document.querySelector("style[data-pxxl=preview]")).toBeNull();
+    expect(document.adoptedStyleSheets.length).toBe(0);
     expect(engine.report("preview")).toBeNull();
     expect(document.getElementById("side").style.display).toBe("none");
   });

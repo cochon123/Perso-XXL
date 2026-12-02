@@ -36,6 +36,6 @@
     }
   },
   "web_accessible_resources": [
-    { "resources": ["assets/Chewy-Regular.ttf", "assets/logo.png"], "matches": ["<all_urls>"] }
+    { "resources": ["panel/panel.html"], "matches": ["http://*/*", "https://*/*"] }
   ]
 }

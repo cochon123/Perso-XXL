@@ -1,15 +1,13 @@
-// The in-page chat panel. Lives in a closed shadow root on a <pxxl-ui data-pxxl-ui> element so the
-// page cannot style it and DOM snapshots skip it.
+// The chat panel UI. It runs in an extension-origin page (panel.html) that the content script embeds in an
+// iframe, so the website can neither see its DOM nor its keystrokes. This page talks to the background and to
+// storage directly; the only things it needs from the web page (the URL, picking elements) come through the
+// content script, via the background (see RPC.PAGE_STATE and friends in common/messages.js).
 
 import { scopeMatches } from "../../../shared/modification.js";
 import { AGENT_PORT, RPC } from "../common/messages.js";
-import { createPicker } from "./picker.js";
-import styles from "./panel.css";
+import { createStoreClient } from "../common/storage.js";
 
-const HOST_TAG = "pxxl-ui";
-const FONT_FAMILY = "Perso XXL Chewy";
-const FONT_PATH = "assets/Chewy-Regular.ttf";
-const LOGO_PATH = "assets/logo.png";
+const LOGO_PATH = "../assets/logo.png";
 const SUGGESTIONS = ["Hide the distracting parts", "Make this page dark", "Make the text bigger"];
 const CONFIRM_DELETE_MS = 3000;
 
@@ -53,8 +51,7 @@ const iconButton = (name, label, onClick, extra = {}) =>
 
 // ---- panel -----------------------------------------------------------------------------------
 
-export function createPanel({ store }) {
-  let root = null; // built on first open
+function createPanel({ store }) {
   let ui = {};
   let open = false;
   let running = false;
@@ -62,37 +59,44 @@ export function createPanel({ store }) {
   let port = null;
   let activity = null; // the tool line still in progress
   let lastAssistantText = "";
+  let allMods = [];
   let pageMods = [];
-  const picked = [];
-  let picker = null;
+  let pageUrl = "";
+  let tabId = null; // the tab this panel sits in; learned from the background
+  let chips = []; // elements picked on the page: [{id, label}], owned by the content script
   let pendingDelete = null;
 
-  const assetUrl = (path) => chrome.runtime.getURL(path);
+  const sendToPage = (type, extra = {}) => chrome.runtime.sendMessage({ type, ...extra }).catch(() => {});
 
-  // ---- mounting
   function mount() {
-    const host = document.createElement(HOST_TAG);
-    host.setAttribute("data-pxxl-ui", "");
-    root = host.attachShadow({ mode: "closed" });
-    root.append(h("style", {}, styles), buildPanel());
-    document.documentElement.append(host);
-    loadFont();
-    store.watch((mods) => setPageMods(mods));
-    store.list().then(setPageMods);
+    document.body.append(buildPanel());
+    store.watch((mods) => setMods(mods));
+    store.list().then(setMods);
     store.watchSettings(refreshStatus);
+    chrome.runtime.onMessage.addListener(onPageMessage);
+    // Keyboard shortcuts and the picker hand focus back here.
+    window.addEventListener("focus", () => ui.chatView.hidden || ui.input.focus());
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") sendToPage(RPC.PANEL_CLOSE);
+    });
     renderEmptyState();
+    ui.input.focus();
+    refreshStatus().then(() => sendToPage(RPC.PANEL_READY));
   }
 
-  // Shadow roots cannot declare @font-face, so register the font on the page. Loading the bytes
-  // ourselves keeps it working under strict page CSP rules.
-  async function loadFont() {
-    try {
-      const data = await (await fetch(assetUrl(FONT_PATH))).arrayBuffer();
-      const face = new FontFace(FONT_FAMILY, data);
-      await face.load();
-      document.fonts.add(face);
-    } catch {
-      // The wordmark falls back to a cursive system font.
+  // Only the content script of our own tab may tell us about the page.
+  function onPageMessage(message, sender) {
+    if (message?.type !== RPC.PAGE_STATE) return;
+    if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || tabId == null || sender.tab?.id !== tabId) return;
+    pageUrl = String(message.url ?? "");
+    chips = Array.isArray(message.chips) ? message.chips : [];
+    renderChips();
+    setMods(allMods);
+    const opened = Boolean(message.open) && !open;
+    open = Boolean(message.open);
+    if (opened) {
+      refreshStatus();
+      ui.input.focus();
     }
   }
 
@@ -134,14 +138,13 @@ export function createPanel({ store }) {
 
     ui.header = h(
       "header",
-      { class: "header", onDblclick: resetPosition },
-      h("img", { class: "logo", src: assetUrl(LOGO_PATH), alt: "" }),
+      { class: "header" },
+      h("img", { class: "logo", src: LOGO_PATH, alt: "" }),
       h("span", { class: "wordmark" }, "Perso XXL"),
       h("span", { class: "spacer" }),
       iconButton("plus", "New chat", newChat),
-      iconButton("close", "Close (Esc)", () => setOpen(false)),
+      iconButton("close", "Close (Esc)", () => sendToPage(RPC.PANEL_CLOSE)),
     );
-    ui.header.addEventListener("pointerdown", startDrag);
 
     ui.panel = h(
       "section",
@@ -149,14 +152,6 @@ export function createPanel({ store }) {
         class: "panel",
         role: "dialog",
         "aria-label": "Perso XXL",
-        hidden: true,
-        // Keep typing away from site keyboard shortcuts.
-        onKeydown: (e) => {
-          e.stopPropagation();
-          if (e.key === "Escape") setOpen(false);
-        },
-        onKeyup: (e) => e.stopPropagation(),
-        onKeypress: (e) => e.stopPropagation(),
       },
       ui.header,
       ui.tabs,
@@ -176,23 +171,16 @@ export function createPanel({ store }) {
     );
   }
 
-  // ---- open / close
-  function setOpen(next) {
-    if (next && !root) mount();
-    open = next;
-    ui.panel.hidden = !next;
-    if (next) {
-      refreshStatus();
-      ui.input.focus();
-    } else {
-      picker?.stop();
-    }
-  }
-
+  // ---- status
   async function refreshStatus() {
     try {
       const status = await chrome.runtime.sendMessage({ type: RPC.PANEL_OPENED });
       configured = Boolean(status?.configured);
+      if (status?.tab) {
+        tabId = status.tab.id;
+        pageUrl ||= status.tab.url ?? "";
+        setMods(allMods);
+      }
     } catch {
       configured = true; // let the first message surface the real problem
     }
@@ -282,8 +270,8 @@ export function createPanel({ store }) {
     ui.input.value = "";
     autosize();
     addBubble("user", text);
-    const hint = picked.length
-      ? `\n\n[The user picked ${picked.length} element(s) on the page with the picker. Call get_user_selection to see them.]`
+    const hint = chips.length
+      ? `\n\n[The user picked ${chips.length} element(s) on the page with the picker. Call get_user_selection to see them.]`
       : "";
     startRun(text + hint);
   }
@@ -350,54 +338,30 @@ export function createPanel({ store }) {
     renderEmptyState();
   }
 
-  // ---- picked elements
-  function startPicking() {
-    picker ??= createPicker({
-      document,
-      window,
-      onPick: (el, { additive }) => {
-        picked.push(el);
-        renderChips();
-        // Shift+click keeps the picker running, so the panel stays out of the way until it ends.
-        if (!additive) reveal();
-      },
-      onCancel: reveal,
-    });
-    ui.panel.style.visibility = "hidden";
-    picker.start();
-  }
-
-  function reveal() {
-    ui.panel.style.visibility = "";
-    ui.input.focus();
-  }
-
-  const describePicked = (el) => {
-    const text = (el.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 24);
-    return `${el.tagName.toLowerCase()}${text ? ` “${text}”` : ""}`;
-  };
+  // ---- picked elements (the picker itself runs in the page)
+  const startPicking = () => sendToPage(RPC.PICKER_START);
 
   function renderChips() {
     ui.chips.replaceChildren(
-      ...picked.map((el) =>
+      ...chips.map(({ id, label }) =>
         h(
           "span",
           { class: "chip" },
-          describePicked(el),
-          h("button", { type: "button", "aria-label": `Remove ${describePicked(el)}`, onClick: () => { picked.splice(picked.indexOf(el), 1); renderChips(); } }, "×"),
+          label,
+          h("button", { type: "button", "aria-label": `Remove ${label}`, onClick: () => sendToPage(RPC.PICKER_REMOVE, { id }) }, "×"),
         ),
       ),
     );
   }
 
   // ---- "This page" list
-  function setPageMods(allMods) {
-    pageMods = allMods.filter((m) => scopeMatches(m.scope, location.href));
+  function setMods(mods) {
+    allMods = mods;
+    pageMods = pageUrl ? mods.filter((m) => scopeMatches(m.scope, pageUrl)) : [];
     renderPageMods();
   }
 
   function renderPageMods() {
-    if (!root) return;
     ui.tabPage.textContent = pageMods.length ? `This page (${pageMods.length})` : "This page";
     ui.pageEmpty.hidden = pageMods.length > 0;
     ui.pageList.replaceChildren(...pageMods.map(modRow));
@@ -437,39 +401,7 @@ export function createPanel({ store }) {
     }, CONFIRM_DELETE_MS);
   }
 
-  // ---- dragging
-  function startDrag(event) {
-    if (event.target.closest("button")) return;
-    const rect = ui.panel.getBoundingClientRect();
-    const dx = event.clientX - rect.left;
-    const dy = event.clientY - rect.top;
-    ui.header.setPointerCapture(event.pointerId);
-    const move = (e) => {
-      const left = Math.min(Math.max(0, e.clientX - dx), window.innerWidth - rect.width);
-      const top = Math.min(Math.max(0, e.clientY - dy), window.innerHeight - 48);
-      Object.assign(ui.panel.style, { left: `${left}px`, top: `${top}px`, right: "auto", bottom: "auto" });
-    };
-    const end = () => {
-      ui.header.removeEventListener("pointermove", move);
-      ui.header.removeEventListener("pointerup", end);
-    };
-    ui.header.addEventListener("pointermove", move);
-    ui.header.addEventListener("pointerup", end);
-  }
-
-  const resetPosition = () => Object.assign(ui.panel.style, { left: "", top: "", right: "", bottom: "" });
-
-  return {
-    toggle: () => setOpen(!open),
-    /** The page URL changed (single-page navigation): the "This page" list depends on it. */
-    refresh() {
-      store.list().then(setPageMods);
-    },
-    /** Elements the user picked that are still on the page. */
-    pickedElements() {
-      for (let i = picked.length - 1; i >= 0; i -= 1) if (!picked[i].isConnected) picked.splice(i, 1);
-      if (root) renderChips();
-      return [...picked];
-    },
-  };
+  return { mount };
 }
+
+createPanel({ store: createStoreClient() }).mount();

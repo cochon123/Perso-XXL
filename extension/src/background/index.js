@@ -10,6 +10,7 @@ import { createAgentRunner } from "./agent-runner.js";
 import { createBridgeClient } from "./bridge-client.js";
 import { createDispatcher } from "./dispatcher.js";
 import { createHistory } from "./history.js";
+import { PANEL_PAGE, createPanelRelay } from "./panel-relay.js";
 import { listenForStoreWrites } from "./store-writes.js";
 import { createTabMessenger, isWebUrl } from "./tab-messaging.js";
 
@@ -22,6 +23,7 @@ const manifest = chrome.runtime.getManifest();
 const store = createStore();
 const dispatcher = createDispatcher({ browser: chrome, store });
 const messenger = createTabMessenger(chrome);
+const panelRelay = createPanelRelay({ tabs: chrome.tabs, panelUrl: chrome.runtime.getURL(PANEL_PAGE) });
 const history = createHistory();
 const pairing = createPairingStore();
 const bridges = createBridgeClient({
@@ -86,11 +88,20 @@ const bridgeStatus = () => ({ bridges: bridges.status(), unpaired: bridges.isUnp
 const pairingInfo = ({ secret, keyId }) => ({ code: formatPairCode(secret), keyId });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (panelRelay.handle(message, sender)) {
+    sendResponse({ ok: true });
+    return false;
+  }
   switch (message?.type) {
     case RPC.PANEL_OPENED:
       bridges.scan();
       store.getSettings().then((settings) =>
-        sendResponse({ configured: isConfigured(settings) && Boolean(settings.provider), provider: settings.provider, ...bridgeStatus() }),
+        sendResponse({
+          configured: isConfigured(settings) && Boolean(settings.provider),
+          provider: settings.provider,
+          tab: panelRelay.tabOf(sender),
+          ...bridgeStatus(),
+        }),
       );
       return true;
     case RPC.BRIDGE_RESCAN:
@@ -122,7 +133,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-// One port per chat message: the panel posts {type:"run", text} or {type:"cancel"}; events stream back.
+// One port per chat message, opened by the panel page (an extension iframe in the tab: `port.sender.tab` is that tab
+// in Chrome and Firefox, which is how the agent knows which tab the chat belongs to). The panel posts {type:"run", text} or {type:"cancel"}; events stream back.
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== AGENT_PORT || !port.sender?.tab) return;
   const tab = port.sender.tab;

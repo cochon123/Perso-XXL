@@ -71,6 +71,8 @@ Any other MCP client (Cursor, Windsurf, Claude Desktop, …):
 
 ### B. From the chat panel in the browser
 
+<p align="center"><img src="docs/media/panel.png" alt="The Perso XXL chat panel open on a web page" width="320" /></p>
+
 Click the Perso XXL toolbar button (or **Alt+Shift+P**) on any website and type what you want.
 The panel's **◎** button lets you point at an element ("make *this* bigger").
 In the extension settings, choose what does the thinking:
@@ -112,6 +114,7 @@ npm install
 npm run bundle         # dist/chrome and dist/firefox (load unpacked from there)
 npm test               # unit tests (vitest + happy-dom)
 npm run e2e            # real Chromium + extension + bridge (+ 2 Claude Code runs; --skip-agent to skip)
+npm run e2e:firefox    # the same against a real Firefox (set PXXL_FIREFOX to a non-snap Firefox binary)
 OPENROUTER_API_KEY=… npm run e2e:byok   # the in-panel API-key agent against a real model
 node bridge/cli.js mcp # run the bridge from source
 ```
