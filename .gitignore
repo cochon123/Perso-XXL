@@ -1,4 +1,6 @@
 .env
-config/env.js
+.env.*
 node_modules/
 dist/
+*.zip
+*.xpi
