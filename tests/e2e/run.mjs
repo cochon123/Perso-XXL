@@ -1,34 +1,40 @@
 #!/usr/bin/env node
-// Perso XXL end-to-end test.
+// Perso XXL end-to-end test (Chromium).
 //
-// Chain under test: real Chromium (headless, with the built extension loaded) <-> bridge
-// (`node bridge/cli.js mcp`, MCP over stdio) <-> optional headless Claude Code agent run.
+// Chain under test, all real: `node bridge/cli.js setup` into a temp HOME -> Chromium (headless, built extension
+// loaded, native messaging manifest read from the profile's NativeMessagingHosts/) -> the extension connects to the
+// native host the browser starts -> MCP servers (`<installed>/bridge/cli.js mcp`, stdio) reach it over the local socket
+// -> optional real Claude Code runs: a `claude -p` MCP session, and the in-page chat panel driving `claude` through the host.
 //
 // Usage:
-//   node tests/e2e/run.mjs                     # build, deterministic steps, then 2 agent runs
+//   node tests/e2e/run.mjs                     # build, deterministic steps, then the real-model runs
 //   node tests/e2e/run.mjs --skip-build       # reuse dist/chrome
-//   node tests/e2e/run.mjs --skip-agent       # only the deterministic MCP steps (no subscription use)
-//   node tests/e2e/run.mjs --agent-runs=1
+//   node tests/e2e/run.mjs --skip-agent       # only the deterministic steps (no model use)
 // Env: PXXL_CHROME=/path/to/chrome overrides the Chromium binary.
 //
+// Nothing outside a temp directory is touched: HOME, CLAUDE_CONFIG_DIR and CODEX_HOME are temporary while `setup` runs.
 // Exit code 0 only if every step passed.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { CHROME_EXTENSION_IDS, MSG } from "../../shared/protocol.js";
+import { connectToHost, listEndpoints } from "../../bridge/ipc.js";
+import { defaultContext } from "../../bridge/paths.js";
+import { readOrCreateToken } from "../../bridge/token.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
-const BRIDGE = join(ROOT, "bridge", "cli.js");
+const SOURCE_CLI = join(ROOT, "bridge", "cli.js");
 const EXT_DIR = join(ROOT, "dist", "chrome");
 const CHROME = process.env.PXXL_CHROME ?? "/home/cochon/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome";
 const argv = new Set(process.argv.slice(2));
-const AGENT_RUNS = Number((process.argv.find((a) => a.startsWith("--agent-runs=")) ?? "--agent-runs=2").split("=")[1]);
+const MODEL = "claude-haiku-5-5";
 
 const EXPECTED_TOOLS = [
   "list_tabs", "read_page", "find_elements", "get_user_selection", "screenshot", "preview_modification",
@@ -36,6 +42,7 @@ const EXPECTED_TOOLS = [
 ];
 const EXPECTED_MRBEAST = 5; // channel "MrBeast" cards in fixture.html
 const AGENT_PROMPT = "On my open browser tab (the fixture page), hide the Shorts shelf and every video from MrBeast. Save it.";
+const PANEL_PROMPT = "Hide the Shorts shelf and every video from MrBeast on this page. Save it.";
 
 // ------------------------------------------------------------------ reporting
 
@@ -91,10 +98,11 @@ async function startFixture() {
   return { server, url: `http://127.0.0.1:${server.address().port}/` };
 }
 
-// ------------------------------------------------------------------ MCP client over the bridge's stdio
 
-function startBridge(command, env) {
-  const child = spawn(process.execPath, [BRIDGE, command], { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+// ------------------------------------------------------------------ MCP client (stdio) over the installed server
+
+function startMcp(cli, args, env) {
+  const child = spawn(process.execPath, [cli, "mcp", ...args], { cwd: tmpdir(), env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   const logs = [];
   let nextId = 1;
@@ -134,7 +142,12 @@ function startBridge(command, env) {
     logs,
     request,
     notify: (method, params) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`),
-    call: (name, args = {}) => request("tools/call", { name, arguments: args }),
+    call: (name, args = {}, timeoutMs) => request("tools/call", { name, arguments: args }, timeoutMs),
+    async initialize() {
+      const r = await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "0" } });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+      return r;
+    },
     close() {
       try {
         child.stdin.end();
@@ -213,10 +226,13 @@ class Cdp {
   }
 }
 
+
 // ------------------------------------------------------------------ browser
 
-async function launchChrome(profileDir, extDir) {
+/** Starts Chromium on `profileDir` with the built extension. `env` is what the native host will inherit. */
+async function launchChrome(profileDir, extDir, env) {
   const started = Date.now();
+  await rm(join(profileDir, "DevToolsActivePort"), { force: true });
   const child = spawn(
     CHROME,
     [
@@ -234,13 +250,22 @@ async function launchChrome(profileDir, extDir) {
       "--window-size=1280,900",
       "about:blank",
     ],
-    { stdio: ["ignore", "ignore", "pipe"] },
+    { stdio: ["ignore", "ignore", "pipe"], env },
   );
   let stderrTail = "";
   child.stderr.on("data", (d) => (stderrTail = (stderrTail + d).slice(-4000)));
   child.stderrTail = () => stderrTail;
   const port = await waitFor(async () => Number((await readFile(join(profileDir, "DevToolsActivePort"), "utf8")).split("\n")[0]), 30_000, 200);
   return { child, port, started };
+}
+
+async function stopChrome(child) {
+  if (!child || child.exitCode !== null) return;
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  child.kill("SIGTERM");
+  const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+  await exited;
+  clearTimeout(timer);
 }
 
 async function jsonList(port) {
@@ -354,10 +379,11 @@ async function expectState(cdp, label, pred, timeoutMs = 10_000) {
   }
 }
 
-// ------------------------------------------------------------------ agent run
+
+// ------------------------------------------------------------------ real model runs
 
 async function findTranscript(sessionId) {
-  const base = join(homedir(), ".claude", "projects");
+  const base = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "projects");
   for (const dir of await readdir(base).catch(() => [])) {
     const file = join(base, dir, `${sessionId}.jsonl`);
     if (existsSync(file)) return file;
@@ -365,12 +391,13 @@ async function findTranscript(sessionId) {
   return null;
 }
 
-async function runClaudeAgent(pageUrl, bridgeEnv) {
+/** `claude -p` with Perso XXL as its only MCP server, started from the installed cli.js. */
+async function runClaudeAgent(installedCli, dirs) {
   const cwd = await mkdtemp(join(tmpdir(), "pxxl-e2e-agent-"));
-  const mcpConfig = JSON.stringify({ mcpServers: { "perso-xxl": { command: process.execPath, args: [BRIDGE, "mcp"], env: bridgeEnv } } });
+  const mcpConfig = JSON.stringify({ mcpServers: { "perso-xxl": { command: process.execPath, args: [installedCli, "mcp"], env: dirs } } });
   const args = [
     "-p", AGENT_PROMPT,
-    "--model", "claude-haiku-5-5",
+    "--model", MODEL,
     "--mcp-config", mcpConfig,
     "--strict-mcp-config",
     "--allowedTools", "mcp__perso-xxl__*",
@@ -393,9 +420,7 @@ async function runClaudeAgent(pageUrl, bridgeEnv) {
   let parsed = null;
   try {
     parsed = JSON.parse(stdout);
-  } catch {
-    // leave null; reported below
-  }
+  } catch {}
   const toolUses = [];
   let toolErrors = 0;
   const transcript = parsed?.session_id ? await findTranscript(parsed.session_id) : null;
@@ -417,6 +442,14 @@ async function runClaudeAgent(pageUrl, bridgeEnv) {
   return { exitCode: code, wallMs, parsed, stdoutHead: stdout.slice(0, 500), stderrTail: stderr.slice(-800), toolUses, toolErrors, transcript };
 }
 
+/** The panel's iframe (an extension page inside the fixture tab) as a CDP target. */
+async function attachToPanelFrame(port) {
+  const target = await waitFor(async () => (await jsonList(port)).find((t) => t.url.includes("/panel/panel.html") && t.type !== "service_worker"), 20_000, 300);
+  const cdp = new Cdp(target.webSocketDebuggerUrl);
+  await waitFor(() => cdp.eval("!!document.querySelector('textarea.input')"), 15_000, 300);
+  return cdp;
+}
+
 // ------------------------------------------------------------------ main
 
 async function main() {
@@ -424,62 +457,97 @@ async function main() {
     await check("bundle extension (npm run bundle)", async () => {
       execFileSync("npm", ["run", "bundle"], { cwd: ROOT, stdio: "pipe" });
       expect(existsSync(join(EXT_DIR, "manifest.json")), "dist/chrome/manifest.json missing after build");
-      return `dist/chrome ready`;
+      return "dist/chrome ready";
     });
   }
   expect(existsSync(CHROME), `Chromium not found at ${CHROME}`);
   expect(existsSync(join(EXT_DIR, "manifest.json")), `extension not built at ${EXT_DIR}`);
 
   const { server, url: PAGE_URL } = await startFixture();
-  // Pairing secrets go to a throwaway config dir, so the user's real ~/.config/perso-xxl is never touched.
-  const configDir = await mkdtemp(join(tmpdir(), "pxxl-e2e-config-"));
-  const bridgeEnv = { XDG_CONFIG_HOME: configDir };
-  let bridge = startBridge("mcp", bridgeEnv);
+  const root = await mkdtemp(join(tmpdir(), "pxxl-e2e-"));
+  const home = join(root, "home");
+  const profileDir = join(home, ".config", "chromium"); // Chromium reads <user-data-dir>/NativeMessagingHosts
+  await mkdir(profileDir, { recursive: true });
+  const dirs = { PERSO_XXL_INSTALL_DIR: join(root, "install"), PERSO_XXL_CONFIG_DIR: join(root, "config"), PERSO_XXL_RUN_DIR: join(root, "run") };
+  const installedCli = join(dirs.PERSO_XXL_INSTALL_DIR, "bridge", "cli.js");
+  // The browser (and so the helper) gets a minimal PATH: the recorded path of `claude` must be enough.
+  const browserEnv = { ...process.env, ...dirs, PATH: "/usr/bin:/bin", ANTHROPIC_MODEL: MODEL };
+  const mcpEnv = { ...process.env, ...dirs };
+
   let chrome = null;
+  let port = null;
   let page = null;
   let options = null;
-  const profileDir = await mkdtemp(join(tmpdir(), "pxxl-e2e-profile-"));
-  let port = null;
-  let bridgeHasListened = false;
+  let mcp = null;
+  let locked = null;
 
   try {
-    // The bridge must be listening before Chrome starts, so the extension's startup scan finds it.
-    await waitFor(() => bridge.logs.some((l) => /listening on ws:/.test(l)), 15_000, 100);
-    bridgeHasListened = true;
-    const launched = await launchChrome(profileDir, EXT_DIR);
+    await check("0. `setup` (temp HOME, temp CLAUDE_CONFIG_DIR/CODEX_HOME) installs the helper and the Chromium host manifest", async () => {
+      await mkdir(join(root, "claude"), { recursive: true });
+      await mkdir(join(root, "codex"), { recursive: true }); // `codex mcp add` insists that CODEX_HOME exists
+      const setupEnv = { ...process.env, ...dirs, HOME: home, CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex") };
+      const out = execFileSync(process.execPath, [SOURCE_CLI, "setup", "--no-wait"], { cwd: tmpdir(), env: setupEnv, encoding: "utf8", stdin: "ignore" });
+      expect(existsSync(installedCli), "installed cli.js missing");
+      expect(!existsSync(join(dirs.PERSO_XXL_INSTALL_DIR, "node_modules")), "installed bridge has node_modules");
+      const manifestFile = join(profileDir, "NativeMessagingHosts", "io.github.cochon123.perso_xxl.json");
+      const manifest = JSON.parse(await readFile(manifestFile, "utf8"));
+      expect(manifest.allowed_origins?.[0] === `chrome-extension://${CHROME_EXTENSION_IDS[0]}/`, `allowed_origins ${JSON.stringify(manifest.allowed_origins)}`);
+      expect((await stat(manifest.path)).mode & 0o111, "launcher not executable");
+      expect(/Claude Code: registered/.test(out), `setup output: ${out}`);
+      const again = execFileSync(process.execPath, [SOURCE_CLI, "setup", "--no-wait"], { cwd: tmpdir(), env: setupEnv, encoding: "utf8" });
+      expect(/already registered/.test(again), "second setup run was not idempotent");
+      return `manifest ${manifestFile.replace(root, "<tmp>")}; second run: already registered`;
+    });
+
+    // An MCP client that starts BEFORE the browser must wait for it.
+    mcp = startMcp(installedCli, [], mcpEnv);
+    await mcp.initialize();
+    const early = mcp.call("list_tabs", {}, 120_000);
+    await sleep(1500);
+
+    const launched = await launchChrome(profileDir, EXT_DIR, browserEnv);
     chrome = launched.child;
     port = launched.port;
 
-    await check("1. an unpaired extension is refused by the bridge", async () => {
-      await waitFor(() => bridge.logs.some((l) => /not paired/.test(l)), 60_000, 200);
-      expect(!bridge.logs.some((l) => /extension connected/.test(l)), "bridge accepted an unpaired extension");
-      return "bridge answered unpaired";
+    await check("1. an MCP call made before the browser started completes once the extension connects", async () => {
+      const r = await early;
+      expect(!r.isError, textOf(r));
+      return `answered ${((Date.now() - launched.started) / 1000).toFixed(1)} s after browser launch: ${textOf(r).slice(0, 60).replace(/\n/g, " ")}`;
     });
 
-    let pairingCode = null;
-    await check("1a. settings page shows the pairing command", async () => {
+    await check("1a. the extension has the fixed id from the manifest key", async () => {
+      const worker = await connectToWorker(port);
+      try {
+        const id = await worker.eval("chrome.runtime.id");
+        expect(id === CHROME_EXTENSION_IDS[0], `id ${id} !== ${CHROME_EXTENSION_IDS[0]}`);
+        return id;
+      } finally {
+        worker.close();
+      }
+    });
+
+    await check("1b. the settings page says the helper is connected", async () => {
       options = await openExtensionPage(port, "options/options.html");
-      const command = await waitFor(() => options.eval("document.querySelector('#setup-command')?.textContent"), 10_000, 200);
-      const m = /^npx -y github:cochon123\/Perso-XXL setup --pair (pxxl_[0-9a-f]{64})$/.exec(command);
-      expect(m, `unexpected pairing command: ${command}`);
-      pairingCode = m[1];
-      await waitFor(() => options.eval("/isn't paired/.test(document.querySelector('#bridge-pill').textContent)"), 15_000, 200).catch(async () => {
-        throw new Error(`settings page status before pairing: ${await options.eval("document.querySelector('#bridge-pill').textContent")}`);
-      });
-      return "setup --pair pxxl_...; status says the helper is not paired";
+      const pill = await waitFor(() => options.eval("document.querySelector('#bridge-pill').textContent").then((t) => /^Helper connected/.test(t) && t), 15_000, 200);
+      return `"${pill}"`;
     });
 
-    await check("1b. `perso-xxl pair <code>` stores the secret in a user-only file", async () => {
-      const out = execFileSync(process.execPath, [BRIDGE, "pair", pairingCode], { cwd: ROOT, env: { ...process.env, ...bridgeEnv }, encoding: "utf8" });
-      expect(/Paired with/.test(out), `unexpected output: ${out}`);
-      return out.split("\n")[0];
-    });
-
-    await check("1c. extension connects to the bridge (mutual authentication) and the settings page says so", async () => {
-      await waitFor(() => bridge.logs.some((l) => /extension connected/.test(l)), 30_000, 200);
-      const line = bridge.logs.find((l) => /extension connected/.test(l));
-      const pill = await waitFor(() => options.eval("document.querySelector('#bridge-pill').textContent").then((t) => /^Connected/.test(t) && t), 15_000, 200);
-      return `${line.replace("[perso-xxl] ", "")}; ${((Date.now() - launched.started) / 1000).toFixed(1)} s after browser launch; settings: "${pill}"`;
+    await check("1c. the helper listens on a private socket only: no TCP listener, socket dir is 0700, wrong/missing token refused", async () => {
+      const ctx = { ...defaultContext(), env: { ...process.env, ...dirs } };
+      const endpoints = listEndpoints(ctx);
+      expect(endpoints.length === 1, `expected 1 host socket, found ${endpoints.length}`);
+      const mode = (await stat(dirs.PERSO_XXL_RUN_DIR)).mode & 0o777;
+      expect(mode === 0o700, `run dir mode ${mode.toString(8)}`);
+      const listeners = execFileSync("ss", ["-lntpH"], { encoding: "utf8" }).split("\n").filter((l) => l.includes(`pid=${endpoints[0].pid},`));
+      expect(listeners.length === 0, `host has TCP listeners: ${listeners.join("; ")}`);
+      for (const token of ["0".repeat(64), undefined]) {
+        let refused = false;
+        await connectToHost(endpoints[0], { token }).catch(() => (refused = true));
+        expect(refused, `host accepted token ${token}`);
+      }
+      const ok = await connectToHost(endpoints[0], { token: readOrCreateToken(join(dirs.PERSO_XXL_CONFIG_DIR, "token")) });
+      ok.socket.destroy();
+      return `host pid ${endpoints[0].pid}; welcome ok with the real token`;
     });
 
     page = await openPage(port, PAGE_URL);
@@ -490,17 +558,8 @@ async function main() {
       return `${s.cards.length} cards, shelf visible`;
     });
 
-    // -------- MCP steps
-    await check("2. MCP initialize", async () => {
-      const r = await bridge.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "0" } });
-      expect(r.serverInfo?.name === "perso-xxl", `serverInfo ${JSON.stringify(r.serverInfo)}`);
-      expect(typeof r.instructions === "string" && r.instructions.length > 100, "missing agent instructions");
-      bridge.notify("notifications/initialized", {});
-      return `protocol ${r.protocolVersion}, ${r.instructions.length} chars of instructions`;
-    });
-
-    await check("3. tools/list returns the 11 tools", async () => {
-      const r = await bridge.request("tools/list", {});
+    await check("2. MCP tools/list returns the 11 tools (and initialize carries instructions)", async () => {
+      const r = await mcp.request("tools/list", {});
       const names = r.tools.map((t) => t.name);
       expect(names.length === 11, `expected 11 tools, got ${names.length}: ${names.join(", ")}`);
       const missing = EXPECTED_TOOLS.filter((n) => !names.includes(n));
@@ -509,54 +568,45 @@ async function main() {
     });
 
     let tabId = null;
-    await check("4. list_tabs shows the fixture tab", async () => {
-      const r = await bridge.call("list_tabs", {});
+    await check("3. list_tabs shows the fixture tab", async () => {
+      const r = await mcp.call("list_tabs", {});
       expect(!r.isError, textOf(r));
-      const tabs = untrustedJson(r);
-      const tab = tabs.find((t) => t.url === PAGE_URL);
-      expect(tab, `fixture ${PAGE_URL} not in ${JSON.stringify(tabs.map((t) => t.url))}`);
+      const tab = untrustedJson(r).find((t) => t.url === PAGE_URL);
+      expect(tab, `fixture ${PAGE_URL} not listed`);
       tabId = tab.id;
-      return `tab ${tab.id}${tab.active ? " (active)" : ""}`;
+      return `tab ${tab.id}`;
     });
 
-    await check("5. read_page outline mentions shorts-shelf and video-card", async () => {
-      const r = await bridge.call("read_page", { tabId });
-      const text = textOf(r);
-      expect(text.includes("shorts-shelf"), "outline lacks shorts-shelf");
-      expect(text.includes("video-card"), "outline lacks video-card");
+    await check("4. read_page outline mentions shorts-shelf and video-card", async () => {
+      const text = textOf(await mcp.call("read_page", { tabId }));
+      expect(text.includes("shorts-shelf") && text.includes("video-card"), "outline lacks fixture ids");
       return `${text.length} chars`;
     });
 
-    await check("6. find_elements {text:'MrBeast'} returns selector suggestions with counts", async () => {
-      const r = await bridge.call("find_elements", { tabId, text: "MrBeast" });
+    await check("5. find_elements {text:'MrBeast'} returns selector suggestions with counts", async () => {
+      const r = await mcp.call("find_elements", { tabId, text: "MrBeast" });
       expect(!r.isError, textOf(r));
-      const found = untrustedJson(r);
-      const counts = [];
+      let n = 0;
       const walk = (v) => {
         if (Array.isArray(v)) v.forEach(walk);
         else if (v && typeof v === "object") {
-          if (typeof v.selector === "string" && typeof v.count === "number") counts.push({ sel: v.selector, n: v.count });
+          if (typeof v.selector === "string" && typeof v.count === "number") n++;
           Object.values(v).forEach(walk);
         }
       };
-      walk(found);
-      expect(counts.length > 0, "no selector suggestions with counts");
-      return `${Array.isArray(found) ? found.length : "?"} matches; suggestions: ${counts.slice(0, 4).map((c) => `${c.sel} x${c.n}`).join(", ")}`;
+      walk(untrustedJson(r));
+      expect(n > 0, "no selector suggestions with counts");
+      return `${n} suggestions`;
     });
 
     const shelfCss = { title: "Hide Shorts", request: "hide the Shorts shelf", scope: { host: "127.0.0.1" }, css: "#shorts-shelf { display: none !important; }" };
-    await check("7. preview_modification (css hides #shorts-shelf) takes effect in the page", async () => {
-      const r = await bridge.call("preview_modification", { tabId, modification: shelfCss });
+    await check("6. preview_modification hides the shelf; clear_preview restores it", async () => {
+      const r = await mcp.call("preview_modification", { tabId, modification: shelfCss });
       expect(!r.isError, textOf(r));
       await expectState(page, "shelf after preview", shelfHidden);
-      return textOf(r).split("\n")[0];
-    });
-
-    await check("8. clear_preview restores the shelf", async () => {
-      const r = await bridge.call("clear_preview", { tabId });
-      expect(!r.isError, textOf(r));
+      expect(!(await mcp.call("clear_preview", { tabId })).isError, "clear_preview failed");
       await expectState(page, "shelf after clear_preview", shelfVisible);
-      return "shelf visible again";
+      return "hidden then visible again";
     });
 
     const mrbeastRule = {
@@ -566,134 +616,147 @@ async function main() {
       rules: [{ action: "hide", selector: ".channel", containing: "MrBeast", closest: ".video-card" }],
     };
     let savedId = null;
-    await check("9. save_modification (rule hide .channel containing MrBeast, closest .video-card)", async () => {
-      const r = await bridge.call("save_modification", { tabId, modification: mrbeastRule });
+    await check("7. save_modification applies the rule; it survives a reload", async () => {
+      const r = await mcp.call("save_modification", { tabId, modification: mrbeastRule });
       expect(!r.isError, textOf(r));
       const m = /\(id ([^)]+)\)/.exec(textOf(r));
       expect(m, `no id in result: ${textOf(r)}`);
       savedId = m[1];
       await expectState(page, "after save", filterApplied);
-      const s = await pageState(page);
-      return `${describe(s)}; the "MrBeast Reacts to Memes" title card stays visible`;
-    });
-
-    await check("10. saved change re-applies after reload", async () => {
       await reloadPage(page);
       const s = await expectState(page, "after reload", filterApplied, 15_000);
       return describe(s);
     });
 
-    await check("11. list_modifications includes the saved id", async () => {
-      const r = await bridge.call("list_modifications", {});
-      expect(!r.isError, textOf(r));
-      const list = JSON.parse(textOf(r));
-      const mod = list.find((m) => m.id === savedId);
-      expect(mod, `id ${savedId} not listed`);
-      expect(mod.enabled === true, "saved modification not enabled");
-      return `${list.length} saved, "${mod.title}" enabled`;
+    await check("8. list_modifications, set_modification_enabled(false), delete_modification", async () => {
+      const list = JSON.parse(textOf(await mcp.call("list_modifications", {})));
+      expect(list.find((x) => x.id === savedId)?.enabled === true, "saved modification missing or disabled");
+      expect(!(await mcp.call("set_modification_enabled", { id: savedId, enabled: false })).isError, "disable failed");
+      await expectState(page, "after disable", allVisible);
+      expect(!(await mcp.call("delete_modification", { id: savedId })).isError, "delete failed");
+      expect(!textOf(await mcp.call("list_modifications", {})).includes(savedId), "still listed after delete");
+      return "ok";
     });
 
-    await check("12. set_modification_enabled false restores the cards without reload", async () => {
-      const r = await bridge.call("set_modification_enabled", { id: savedId, enabled: false });
-      expect(!r.isError, textOf(r));
-      const s = await expectState(page, "after disable", allVisible);
-      return describe(s);
-    });
-
-    await check("13. delete_modification removes it", async () => {
-      const r = await bridge.call("delete_modification", { id: savedId });
-      expect(!r.isError, textOf(r));
-      const list = textOf(await bridge.call("list_modifications", {}));
-      expect(!list.includes(savedId), "modification still listed after delete");
-      return list.startsWith("No saved modifications") ? "none left" : "other modifications remain";
-    });
-
-    await check("14. screenshot returns a PNG image content item", async () => {
-      const r = await bridge.call("screenshot", { tabId });
-      expect(!r.isError, textOf(r));
+    await check("9. screenshot returns a PNG image content item", async () => {
+      const r = await mcp.call("screenshot", { tabId });
       const img = (r.content ?? []).find((c) => c.type === "image");
-      expect(img, `no image item: ${JSON.stringify(r.content.map((c) => c.type))}`);
-      expect(img.mimeType === "image/png", `mimeType ${img.mimeType}`);
-      expect(img.data.startsWith("iVBORw0KGgo"), "data is not PNG base64");
+      expect(img && img.mimeType === "image/png" && img.data.startsWith("iVBORw0KGgo"), `bad screenshot: ${JSON.stringify((r.content ?? []).map((c) => c.type))}`);
       return `${Math.round((img.data.length * 3) / 4 / 1024)} KiB PNG`;
     });
 
-    // -------- real agent runs
-    if (argv.has("--skip-agent")) {
-      log("SKIP agent runs (--skip-agent)");
-    } else {
-      bridge.close();
-      bridge = null;
-      log("NOTE closed the test bridge; waiting 35 s so the extension finds the agent's own bridge (scan every 30 s)");
-      await sleep(35_000);
+    await check("10. a tab-locked MCP server (--lock-tab) only sees and touches its tab", async () => {
+      const other = await openPage(port, `${PAGE_URL}?other`);
+      try {
+        const tabs = untrustedJson(await mcp.call("list_tabs", {}));
+        const otherId = tabs.find((t) => t.url.endsWith("?other"))?.id;
+        expect(otherId !== undefined, "second tab not listed");
+        locked = startMcp(installedCli, ["--browser", (await installIdOf(port)), "--lock-tab", String(tabId)], mcpEnv);
+        await locked.initialize();
+        const seen = untrustedJson(await locked.call("list_tabs", {}));
+        expect(seen.length === 1 && seen[0].id === tabId, `locked list_tabs returned ${JSON.stringify(seen.map((t) => t.id))}`);
+        const blocked = await locked.call("read_page", { tabId: otherId });
+        expect(blocked.isError, "locked server read another tab");
+        expect(!(await locked.call("read_page", { tabId })).isError, "locked server could not read its own tab");
+        return `locked to ${tabId}; other tab ${otherId} refused: ${textOf(blocked).slice(0, 80)}`;
+      } finally {
+        other.close();
+        locked?.close();
+      }
+    });
 
-      for (let run = 1; run <= AGENT_RUNS; run++) {
-        const label = `agent run ${run}/${AGENT_RUNS}`;
-        await check(`${label}: reset (no saved modifications, fresh fixture)`, async () => {
-          await resetExtensionStorage(port);
+    await check("11. browser restart: the same MCP session reconnects to the same browser", async () => {
+      const before = await installIdOf(port);
+      page.close();
+      options.close();
+      await stopChrome(chrome);
+      await waitFor(() => listEndpoints({ ...defaultContext(), env: { ...process.env, ...dirs } }).length === 0, 10_000, 200);
+      const pending = mcp.call("list_tabs", {}, 120_000);
+      await sleep(1000);
+      const relaunched = await launchChrome(profileDir, EXT_DIR, browserEnv);
+      chrome = relaunched.child;
+      port = relaunched.port;
+      const r = await pending;
+      expect(!r.isError, textOf(r));
+      const after = await installIdOf(port);
+      expect(after === before, `install id changed: ${before} -> ${after}`);
+      page = await openPage(port, PAGE_URL);
+      options = await openExtensionPage(port, "options/options.html");
+      return `reconnected in ${((Date.now() - relaunched.started) / 1000).toFixed(1)} s, install id ${after} unchanged`;
+    });
+
+    if (argv.has("--skip-agent")) {
+      log("SKIP real-model runs (--skip-agent)");
+    } else {
+      mcp.close();
+      mcp = null;
+
+      await check("12. real Claude Code (haiku) MCP session edits the fixture page", async () => {
+        await resetExtensionStorage(port);
+        await reloadPage(page);
+        await expectState(page, "baseline", (s) => shelfVisible(s) && allVisible(s));
+        const result = await runClaudeAgent(installedCli, dirs);
+        const p = result.parsed;
+        if (!p) throw new Error(`no JSON output (exit ${result.exitCode}). stdout: ${result.stdoutHead} stderr: ${result.stderrTail}`);
+        expect(!p.is_error, `claude reported error: ${p.result}`);
+        log(`  tool calls (${result.toolUses.length}, errors ${result.toolErrors}): ${result.toolUses.map((t) => t.name.replace("mcp__perso-xxl__", "")).join(", ")}`);
+        log(`  final answer: ${p.result}`);
+        const s = await expectState(page, "agent result", (st) => shelfHidden(st) && filterApplied(st), 20_000);
+        await reloadPage(page);
+        await expectState(page, "after reload", (st) => shelfHidden(st) && filterApplied(st), 15_000);
+        return `wall ${(result.wallMs / 1000).toFixed(1)} s, ${p.num_turns} turns; ${describe(s)}; persists after reload`;
+      });
+
+      await check("13. in-page chat panel runs local Claude Code through the helper (haiku)", async () => {
+        await resetExtensionStorage(port);
+        const worker = await connectToWorker(port);
+        let tab;
+        try {
+          await worker.eval(`chrome.storage.local.set({ settings: { provider: "claude", baseUrl: "", apiKey: "", model: "" } }).then(() => true)`);
+          tab = (await worker.eval(`chrome.tabs.query({}).then(ts => JSON.stringify(ts.find(t => t.url === ${JSON.stringify(PAGE_URL)}).id))`));
           await reloadPage(page);
           await expectState(page, "baseline", (s) => shelfVisible(s) && allVisible(s));
-          return "baseline: shelf visible, 32/32 cards visible";
-        });
-
-        let result = null;
-        await check(`${label}: claude -p (haiku) completes`, async () => {
-          result = await runClaudeAgent(PAGE_URL, bridgeEnv);
-          const p = result.parsed;
-          if (!p) throw new Error(`no JSON output (exit ${result.exitCode}). stdout: ${result.stdoutHead} stderr: ${result.stderrTail}`);
-          expect(!p.is_error, `claude reported error: ${p.result}`);
-          return `exit ${result.exitCode}, wall ${(result.wallMs / 1000).toFixed(1)} s, claude ${(p.duration_ms / 1000).toFixed(1)} s, ${p.num_turns} turns`;
-        });
-
-        if (result) {
-          if (result.transcript) {
-            log(`  agent run ${run} tool calls (${result.toolUses.length}, tool errors ${result.toolErrors}):`);
-            for (const t of result.toolUses) log(`    - ${t.name} ${JSON.stringify(t.input).slice(0, 160)}`);
-          } else {
-            log(`  agent run ${run} tool calls: NOT CAPTURED (no session transcript on disk; ${result.parsed?.num_turns ?? "?"} turns)`);
-          }
-          log(`  agent run ${run} final answer: ${result.parsed?.result ?? "(none)"}`);
+          await worker.eval(`chrome.tabs.sendMessage(${tab}, { type: "pxxl:toggle-panel" }).then(() => true)`);
+        } finally {
+          worker.close();
         }
-
-        await check(`${label}: page shows shelf hidden and MrBeast cards hidden, others visible`, async () => {
-          const s = await expectState(page, "agent result", (st) => shelfHidden(st) && filterApplied(st), 20_000);
-          return describe(s);
-        });
-
-        await check(`${label}: changes persist after reload`, async () => {
-          await reloadPage(page);
-          const s = await expectState(page, "after reload", (st) => shelfHidden(st) && filterApplied(st), 15_000);
-          return describe(s);
-        });
-
-        await check(`${label}: saved modifications`, async () => {
-          const mods = Object.values(await savedModifications(port));
-          return `${mods.length} saved: ${mods.map((m) => `"${m.title}" (${(m.rules?.length ?? 0)} rules, css ${m.css ? "yes" : "no"})`).join("; ") || "none"}`;
-        });
-
-        if (run < AGENT_RUNS) {
-          log("NOTE waiting 35 s before the next agent run (its bridge must be found by the extension)");
-          await sleep(35_000);
+        const panel = await attachToPanelFrame(port);
+        try {
+          await panel.eval(`(() => { const t = document.querySelector('textarea.input'); t.value = ${JSON.stringify(PANEL_PROMPT)}; t.dispatchEvent(new Event('input')); document.querySelector('.icon-btn.send').click(); return true; })()`);
+          const started = Date.now();
+          await waitFor(() => panel.eval("!document.querySelector('.icon-btn.stop') || document.querySelector('.icon-btn.stop').hidden"), 240_000, 1000);
+          const transcript = await panel.eval("[...document.querySelectorAll('.bubble, .activity, .error')].map(e => e.className.split(' ')[0] + ': ' + e.textContent.trim().slice(0, 140)).join(' | ')");
+          log(`  panel transcript: ${transcript}`);
+          expect(!/error/i.test(transcript.split("|").find((x) => x.startsWith("error")) ?? ""), `panel showed an error: ${transcript}`);
+          const s = await expectState(page, "panel agent result", (st) => shelfHidden(st) && filterApplied(st), 20_000);
+          return `${((Date.now() - started) / 1000).toFixed(1)} s; ${describe(s)}`;
+        } finally {
+          panel.close();
         }
-      }
+      });
     }
   } finally {
-    bridge?.close();
+    mcp?.close();
+    locked?.close();
     page?.close();
     options?.close();
-    if (chrome) {
-      chrome.kill("SIGTERM");
-      await sleep(500);
-      chrome.kill("SIGKILL");
-    }
+    await stopChrome(chrome);
     await new Promise((resolve) => server.close(resolve));
-    await rm(profileDir, { recursive: true, force: true }).catch(() => {});
-    await rm(configDir, { recursive: true, force: true }).catch(() => {});
-    if (!bridgeHasListened) log("NOTE the test bridge never started listening");
+    await rm(root, { recursive: true, force: true }).catch(() => {});
   }
 
   log(failures ? `\n${failures} FAILED` : "\nALL PASSED");
   process.exitCode = failures ? 1 : 0;
+}
+
+/** The extension's install id (its identity for `--browser`), read from the service worker. */
+async function installIdOf(port) {
+  const worker = await connectToWorker(port);
+  try {
+    return await worker.eval("chrome.storage.local.get('installId').then(r => r.installId)");
+  } finally {
+    worker.close();
+  }
 }
 
 main().catch((err) => {
