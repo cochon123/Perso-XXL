@@ -6,6 +6,15 @@
 "Hide Shorts on YouTube." "Make Hacker News dark." "Hide every video from MrBeast."<br/>
 Your changes are saved per site, come back every visit, and can be turned off in one click.</p>
 
+<p align="center"><img src="docs/media/landing-hero.webp" alt="Perso XXL: make every app truly yours" width="860" /></p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="site/pictures/Boring_yt.webp" alt="A plain YouTube-style home page" width="420" /><br/><em>Before</em></td>
+    <td align="center" width="50%"><img src="site/pictures/One-piece_yt.webp" alt="The same page restyled with a One Piece theme" width="420" /><br/><em>After: "give YouTube a One Piece theme"</em></td>
+  </tr>
+</table>
+
 ---
 
 ## Install (2 minutes)
