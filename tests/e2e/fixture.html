@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fixture Video Home</title>
+  <style>
+    :root { color-scheme: light; }
+    body { margin: 0; font-family: Arial, sans-serif; background: #fff; color: #0f0f0f; }
+    .topbar { height: 56px; display: flex; align-items: center; padding: 0 16px; background: #f9f9f9; border-bottom: 1px solid #ddd; gap: 16px; }
+    .topbar .logo { font-weight: bold; color: #c00; }
+    .topbar input { flex: 1; max-width: 520px; height: 32px; border: 1px solid #ccc; border-radius: 16px; padding: 0 12px; }
+    .layout { display: flex; }
+    .sidebar { width: 220px; padding: 12px; box-sizing: border-box; border-right: 1px solid #eee; min-height: calc(100vh - 56px); }
+    .sidebar a { display: block; padding: 8px 4px; color: #0f0f0f; text-decoration: none; }
+    .content { flex: 1; padding: 16px; }
+    #shorts-shelf { margin-bottom: 24px; }
+    #shorts-shelf h2 { font-size: 18px; margin: 0 0 8px; }
+    .shorts-row { display: flex; gap: 8px; overflow: hidden; }
+    .short-card { width: 120px; height: 200px; background: #222; color: #fff; border-radius: 8px; padding: 8px; box-sizing: border-box; font-size: 13px; flex: none; }
+    .feed { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+    .video-card { border-radius: 8px; }
+    .video-card .thumb { height: 120px; background: linear-gradient(135deg, #8ab4f8, #e8eaed); border-radius: 8px; }
+    .video-card h3 { font-size: 14px; margin: 8px 0 2px; }
+    .video-card .channel { font-size: 12px; color: #606060; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <span class="logo">FixTube</span>
+    <input type="search" placeholder="Search" aria-label="Search">
+  </header>
+  <div class="layout">
+    <nav class="sidebar" aria-label="Guide">
+      <a href="#home">Home</a>
+      <a href="#subs">Subscriptions</a>
+      <a href="#library">Library</a>
+    </nav>
+    <main class="content">
+      <section id="shorts-shelf" aria-label="Shorts">
+        <h2>Shorts</h2>
+        <div class="shorts-row">
+          <div class="short-card">Short: cat falls off couch</div>
+          <div class="short-card">Short: 10 second recipe</div>
+          <div class="short-card">Short: bike trick</div>
+          <div class="short-card">Short: sunset timelapse</div>
+          <div class="short-card">Short: dance break</div>
+        </div>
+      </section>
+      <div class="feed" id="feed">
+        <!-- 32 video cards; channel "MrBeast" on 5 of them. "MrBeast Reacts to Memes" has MrBeast only in its TITLE (must stay visible). -->
+        <div class="video-card"><div class="thumb"></div><h3>I Gave 1000 People a Free House</h3><div class="channel">MrBeast</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>How Rockets Actually Land</h3><div class="channel">Scott Manley</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Why Ice Floats</h3><div class="channel">Veritasium</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Last To Leave The Island Wins</h3><div class="channel">MrBeast</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Bread Science Explained</h3><div class="channel">Ann Reardon</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Building a Desk From Scrap</h3><div class="channel">Ben Krasnow</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Jazz Piano in 20 Minutes</h3><div class="channel">Adam Neely</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Typing Test at 200 WPM</h3><div class="channel">Tom Scott</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Chess Endgames for Beginners</h3><div class="channel">Hikaru</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>I Spent 100 Days in a Cave</h3><div class="channel">MrBeast</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Inside a Cargo Ship</h3><div class="channel">Real Engineering</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Sourdough From Zero</h3><div class="channel">Joshua Weissman</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Modular Synth Basics</h3><div class="channel">Look Mum No Computer</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Pottery Wheel Tour</h3><div class="channel">Ceramics Daily</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Giving Away a Lamborghini</h3><div class="channel">MrBeast</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Geology of the Alps</h3><div class="channel">Kurzgesagt</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Watch Repair Basics</h3><div class="channel">Clock Tutorials</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Solar Panels at Home</h3><div class="channel">EEVblog</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>A Day With Wolves</h3><div class="channel">Nat Geo Wild</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Tiny Houses Tour</h3><div class="channel">Living Small</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Ranking Every Pizza Chain</h3><div class="channel">Babish</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Blindfolded Speedrun</h3><div class="channel">Speedrun Club</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>MrBeast Reacts to Memes</h3><div class="channel">Mr Reactor</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Glassblowing Live</h3><div class="channel">Hot Shop</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Vintage Radios Restored</h3><div class="channel">Radio Lab Kids</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Cheap vs Expensive Coffee</h3><div class="channel">Coffee Corner</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Mountain Bike Crash Compilation</h3><div class="channel">Trail Life</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Learning Japanese With Anime</h3><div class="channel">Nihongo Now</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Making a Watch Movement</h3><div class="channel">Gear Works</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Drone Footage of Iceland</h3><div class="channel">Sky Lines</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>Budget Gaming PC Build</h3><div class="channel">Tech Bargains</div></div>
+        <div class="video-card"><div class="thumb"></div><h3>The Most Expensive Sandwich</h3><div class="channel">MrBeast</div></div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

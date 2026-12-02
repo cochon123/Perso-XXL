@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Perso XXL",
+  "version": "0.0.0",
+  "description": "Change how any website looks by describing it. Saved per site, applied on every visit.",
+  "minimum_chrome_version": "120",
+  "icons": {
+    "16": "assets/icons/icon-16.png",
+    "32": "assets/icons/icon-32.png",
+    "48": "assets/icons/icon-48.png",
+    "128": "assets/icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Perso XXL",
+    "default_icon": {
+      "16": "assets/icons/icon-16.png",
+      "32": "assets/icons/icon-32.png"
+    }
+  },
+  "permissions": ["storage", "tabs", "alarms", "activeTab", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "options_ui": { "page": "options/options.html", "open_in_tab": true },
+  "commands": {
+    "toggle-panel": {
+      "suggested_key": { "default": "Alt+Shift+P" },
+      "description": "Show or hide the Perso XXL panel"
+    }
+  },
+  "web_accessible_resources": [
+    { "resources": ["panel/panel.html"], "matches": ["http://*/*", "https://*/*"] }
+  ]
+}

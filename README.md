@@ -1,247 +1,128 @@
-# Perso XXL
+<p align="center"><img src="extension/assets/logo.png" width="96" alt="" /></p>
 
-Perso XXL is a Chrome/Chromium and Firefox extension that generates and applies AI-personalized website layout plans through OpenRouter.
+<h1 align="center">Perso XXL</h1>
 
-<p align="center">
-  <img src="landing/perso-xxl-logo.png" alt="Perso XXL logo" width="120" />
-</p>
+<p align="center"><b>Change how any website looks by describing it.</b><br/>
+"Hide Shorts on YouTube." "Make Hacker News dark." "Hide every video from MrBeast."<br/>
+Your changes are saved per site, come back every visit, and can be turned off in one click.</p>
 
-<img src="docs/media/landing-hero.webp" alt="Perso XXL landing page hero: Make every app truly yours" width="960" />
-
-*Landing page. The floating cards are the nature and My Little Pony theme images.*
-
-<img src="docs/media/command-palette.png" alt="Perso XXL command palette open on a web page, with the prompt Hide the sidebar" width="960" />
-
-*Command palette on a web page, opened from the extension. The page underneath is the site being edited.*
-
-Theme images from `landing/pictures`, as used on the landing page:
+<p align="center"><img src="docs/media/landing-hero.webp" alt="Perso XXL: make every app truly yours" width="860" /></p>
 
 <table>
   <tr>
-    <td align="center" width="50%">
-      <img src="landing/pictures/nature_yt.webp" alt="Nature theme on a YouTube-style page, used as a floating card in the landing hero" width="420" />
-      <br />
-      <em>Nature theme. Floating card in the landing hero.</em>
-    </td>
-    <td align="center" width="50%">
-      <img src="landing/pictures/my-little-pony_yt.webp" alt="My Little Pony theme on a YouTube-style page, used as a floating card in the landing hero" width="420" />
-      <br />
-      <em>My Little Pony theme. Floating card in the landing hero.</em>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <img src="landing/pictures/Boring_yt.webp" alt="Default YouTube-style layout, the before state in the landing comparison" width="420" />
-      <br />
-      <em>Default layout. Before state in the landing comparison.</em>
-    </td>
-    <td align="center">
-      <img src="landing/pictures/One-piece_yt.webp" alt="One Piece theme, the after state in the landing comparison" width="420" />
-      <br />
-      <em>One Piece theme. After state in the landing comparison.</em>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <img src="landing/pictures/space_yt.webp" alt="Space theme on a YouTube-style page, from the landing card stack" width="420" />
-      <br />
-      <em>Space theme. Card in the landing personalization section.</em>
-    </td>
-    <td align="center">
-      <img src="landing/pictures/tech_yt.webp" alt="Tech theme on a YouTube-style page, from the landing card stack" width="420" />
-      <br />
-      <em>Tech theme. Card in the landing personalization section.</em>
-    </td>
+    <td align="center" width="50%"><img src="site/pictures/Boring_yt.webp" alt="A plain YouTube-style home page" width="420" /><br/><em>Before</em></td>
+    <td align="center" width="50%"><img src="site/pictures/One-piece_yt.webp" alt="The same page restyled with a One Piece theme" width="420" /><br/><em>After: "give YouTube a One Piece theme"</em></td>
   </tr>
 </table>
 
-## What is implemented
+---
 
-- MV3 extension scaffold.
-- Centered in-page command palette where the user describes what to change.
-- Element picker: click the **◎** button to select one or more page elements as context for the AI.
-- Page DOM summary plus user selections sent to a single AI planning call.
-- Strict JSON transform-plan generation through OpenRouter.
-- Plan validation that blocks raw selectors on rules, unsafe CSS patterns, and unsupported rule types.
-- Generic executor for `style`, `visibility`, `attribute`, and restricted `css` rules via `targetMap` selectors.
-- Multiple managed modifications per page, stored as independent enable/disable/delete records.
-- In-page modification manager plus a dedicated extension dashboard for all modified pages.
-- Trusted capability rules for product workflows:
-  - `scrollLock`
-  - `shortcutButton`, which creates an extension-owned button that clicks an existing page action.
-  - `moveElement`, which moves an existing page element to a selected destination or anchor and can be reverted.
-  - `insertElement`, which adds safe extension-owned page content from a restricted element descriptor.
-  - `cloneElement`, which duplicates an existing page element into a new location.
-  - `swapElements`, which swaps two existing page elements.
-  - `menuShortcut`, which creates a shortcut button that opens an existing menu and clicks a named menu action.
-- Remote image URL download through the background worker, converted into a safe extension asset before use as `asset:<assetId>`.
-- Background injection fallback so the command palette can open on already-loaded pages after extension reloads.
-- Saved modifications are stored per hostname + pathname and reapply when the page changes.
+## Install (2 minutes)
 
-## Load locally in Chrome/Chromium
+**Chrome, Edge, Brave, Arc**
+1. Download `perso-xxl-chrome-*.zip` from the [latest release](https://github.com/cochon123/Perso-XXL/releases/latest) and unzip it.
+2. Open `chrome://extensions`, switch on **Developer mode** (top right), click **Load unpacked**, pick the unzipped folder.
 
-Build the Chromium extension files:
+**Firefox**
+- Install `perso-xxl-firefox-*.xpi` from the [latest release](https://github.com/cochon123/Perso-XXL/releases/latest) when it's there (signed builds).
+  Otherwise: `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → pick `manifest.json` from the unzipped Firefox zip (lasts until Firefox restarts).
+- Then open the Perso XXL settings and click **Allow Perso XXL on all websites** (Firefox asks for this separately).
+
+## Use it
+
+Pick **one** of these. You can mix them.
+
+### A. From your AI agent: Claude Code, Codex, Cursor, …
+
+If you already pay for Claude or ChatGPT, this costs nothing extra: your agent does the thinking,
+Perso XXL gives it hands in your browser.
+
+Open the Perso XXL settings, go to **Use from your AI agent**, copy the command and paste it in a terminal. It looks like this:
 
 ```sh
-npm run build:chromium
+npx -y github:cochon123/Perso-XXL setup --pair <code from the extension settings>
 ```
 
-Start the dev log terminal:
+That pairs your browser with this computer (once; the code is a private key, don't share it) and registers
+Perso XXL in Claude Code and Codex (whichever you have). Then just ask your agent:
+
+> make my YouTube home page less distracting
+
+It reads the page, previews a change, checks it with a screenshot, and saves it.
+Needs [Node.js](https://nodejs.org) 20+. Keep the browser open.
+
+<details><summary>Manual setup / other agents</summary>
+
+Pair your browser once with `npx -y github:cochon123/Perso-XXL pair <code from the extension settings>`, then:
 
 ```sh
-PERSO_DATABASE_URL=postgres://user:password@localhost:5432/perso_xxl npm run dev:server
+claude mcp add --scope user perso-xxl -- npx -y github:cochon123/Perso-XXL mcp
+codex mcp add perso-xxl -- npx -y github:cochon123/Perso-XXL mcp
 ```
 
-1. Open `chrome://extensions`.
-2. Enable Developer mode.
-3. Choose "Load unpacked".
-4. Select `dist/chromium`.
-5. Open any `http` or `https` website.
-6. Click the extension icon, or press `Ctrl+Shift+P`, to open the centered Perso XXL command palette.
-7. Optionally click **◎** to pick element(s), describe what to change, and click "Generate and apply".
-
-For local images, use "Attach image" in the command palette. Browser extensions cannot read a local path typed into the prompt, such as `/home/me/image.png`, without an explicit file picker selection.
-
-With the dev server running, extension events will stream into your terminal. Like/dislike feedback is saved to Postgres and can be reviewed at `http://localhost:8787/feedback`.
-
-## Load locally in Firefox
-
-Build the Firefox extension files:
-
-```sh
-npm run build:firefox
-```
-
-This regenerates `manifest-firefox.json` from `manifest.json` before packaging.
-
-Start the dev log terminal:
-
-```sh
-PERSO_DATABASE_URL=postgres://user:password@localhost:5432/perso_xxl npm run dev:server
-```
-
-1. Open `about:debugging#/runtime/this-firefox`.
-2. Choose "Load Temporary Add-on...".
-3. Select `dist/firefox/manifest.json`.
-4. Open any `http` or `https` website.
-5. Click the extension icon, or press `Ctrl+Shift+P`, to open the centered Perso XXL command palette.
-
-Temporary add-ons are removed when Firefox restarts, so reload the manifest from `about:debugging` after restarting the browser.
-
-To build both browser variants at once:
-
-```sh
-npm run build
-```
-
-## OpenRouter key
-
-For this prototype, the key lives in `.env` and is copied into `config/env.js`.
-
-After changing `.env`, run:
-
-```sh
-node scripts/build-env.mjs
-```
-
-Set `DEV_LOGS=false` in `.env` and rebuild if you want to disable terminal logging.
-
-Reasoning is enabled by default via OpenRouter's unified `reasoning` parameter (`enabled: true`, `effort: low`). To disable or tune it in `.env`:
-
-```env
-OPENROUTER_REASONING_ENABLED=false
-OPENROUTER_REASONING_EFFORT=high
-OPENROUTER_REASONING_EXCLUDE=false
-```
-
-Then run `node scripts/build-env.mjs`.
-
-This is acceptable for a local prototype only. A production extension should call your own backend, and the backend should call OpenRouter.
-
-## Pipeline
-
-```txt
-User prompt + optional element picks
-→ Page DOM summary + selection snapshots
-→ AI transform planner
-→ Plan validator
-→ Managed modification record
-→ Composed active plan
-→ Executor
-```
-
-The user can pick one or more elements (for example, swap "this" with "this"). The AI receives the full page DOM summary plus those selections as grounding, including a bounded list of hidden interactive/menu-like nodes when they already exist in the DOM, and infers broader selectors when the prompt implies a class of elements.
-
-## Transform plan shape
-
-The model must return JSON like:
+Any other MCP client (Cursor, Windsurf, Claude Desktop, …):
 
 ```json
-{
-  "version": "2.0",
-  "site": {
-    "hostname": "docs.google.com",
-    "pathname": "/document/d/abc/edit",
-    "urlPattern": "docs.google.com/document/*"
-  },
-  "sourcePrompt": "Remove the Gemini button",
-  "selections": [{ "id": "sel_1", "tag": "button", "ariaLabel": "Ask Gemini" }],
-  "targetMap": {
-    "gemini_button": {
-      "source": "selection",
-      "selectionRef": "sel_1",
-      "selectors": ["button[aria-label='Ask Gemini']"],
-      "fallbackSelectors": []
-    }
-  },
-  "rules": [
-    {
-      "id": "hide-gemini",
-      "type": "visibility",
-      "targetRef": "gemini_button",
-      "action": "hide"
-    }
-  ]
-}
+{ "mcpServers": { "perso-xxl": { "command": "npx", "args": ["-y", "github:cochon123/Perso-XXL", "mcp"] } } }
 ```
 
-The extension does not execute model-generated JavaScript. Agent-like behaviors should be added as validated capabilities.
+`npx -y github:cochon123/Perso-XXL doctor` checks that everything can talk to each other.
+</details>
 
-Structural changes are implemented as trusted capabilities rather than arbitrary HTML:
+### B. From the chat panel in the browser
 
-- `insertElement` supports a restricted set of tags, attributes, styles, child descriptors, `asset:<assetId>` image sources, and `append`/`prepend`/`before`/`after`/`replace` placement.
-- `cloneElement` copies an existing matched element and places the clone with the same placement options.
-- `moveElement` supports `append`, `prepend`, `before`, and `after`.
-- `swapElements` exchanges two matched existing elements.
-- `menuShortcut` is for actions hidden behind menus: it creates a managed shortcut, clicks the menu opener, then clicks the visible menu item matching `actionText`.
+<p align="center"><img src="docs/media/panel.png" alt="The Perso XXL chat panel open on a web page" width="320" /></p>
 
-## Dashboard and page manager
+Click the Perso XXL toolbar button (or **Alt+Shift+P**) on any website and type what you want.
+The panel's **◎** button lets you point at an element ("make *this* bigger").
+In the extension settings, choose what does the thinking:
 
-Each generated plan is saved as a modification record with:
+- **Your Claude Code or Codex**: uses your existing subscription through the official CLI.
+  Pair once (see above), then run `npx -y github:cochon123/Perso-XXL serve` and leave it running (or just have an agent session open that uses Perso XXL).
+- **An API key**: OpenRouter, OpenAI, Google Gemini, or any OpenAI-compatible endpoint.
+  The default model (GPT-6 Luna) costs a fraction of a cent per change.
 
-- `id`
-- `title`
-- `enabled`
-- `sourcePrompt`
-- `plan`
-- timestamps
+### Undo
 
-The in-page manager lets you toggle or remove modifications for the current page. The dashboard is available from the page manager or from the extension options page and shows all modified pages, all rules, and site-level reset controls.
+Every change shows up in the panel under **This page** with an on/off switch and a delete button.
+The settings page lists everything, per site, with export/import.
 
-## Feedback collection
+## Is this safe?
 
-The like/dislike controls on assistant messages post feedback to the local developer server:
+- **No code from the AI runs in your pages.** Changes are CSS and a small set of declarative
+  actions (hide, restyle, move, insert sanitized HTML, change text). Scripts, event handlers and
+  `javascript:` links are rejected.
+- **Your subscriptions stay yours.** Perso XXL never reads or copies Claude/ChatGPT login tokens;
+  it only runs the official `claude` / `codex` programs, the same way you would in a terminal.
+- **Only this computer can drive your browser.** The local bridge listens on `127.0.0.1`, refuses
+  connections that don't come from a browser extension, and only talks to an extension that proves it holds the
+  pairing code you copied from the settings (and the extension checks the same of the bridge), so other
+  extensions or programs can't use it or pose as it. Agent runs started from the chat panel can only use the tab you are on,
+  and the Claude Code / Codex they launch get only Perso XXL's tools.
+- **API keys stay in your browser** and are only sent to the provider you picked. No analytics.
+
+## How it works
+
+The extension holds the tools (read the page, find elements, preview, screenshot, save, toggle, delete).
+Whatever the brain is (your agent over MCP, or the panel's chat), it calls the same tools.
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Develop
 
 ```sh
 npm install
-PERSO_DATABASE_URL=postgres://user:password@localhost:5432/perso_xxl npm run dev:server
+npm run bundle         # dist/chrome and dist/firefox (load unpacked from there)
+npm test               # unit tests (vitest + happy-dom)
+npm run e2e            # real Chromium + extension + bridge (+ 2 Claude Code runs; --skip-agent to skip)
+npm run e2e:firefox    # the same against a real Firefox (set PXXL_FIREFOX to a non-snap Firefox binary)
+OPENROUTER_API_KEY=… npm run e2e:byok   # the in-panel API-key agent against a real model
+node bridge/cli.js mcp # run the bridge from source
 ```
 
-The server creates the `feedback_events` table automatically. Open `http://localhost:8787/feedback` to review totals and recent feedback. You can also use `DATABASE_URL` instead of `PERSO_DATABASE_URL`.
+Releases: push a tag `vX.Y.Z` and GitHub Actions builds the zips. If the repository has the
+`AMO_JWT_ISSUER` / `AMO_JWT_SECRET` secrets ([addons.mozilla.org API keys](https://addons.mozilla.org/developers/addon/api/key/)),
+it also signs the Firefox build so it installs permanently.
 
-## Next implementation steps
+`site/` is the landing page (static, see `site/README.md`).
 
-- Add mock sign-in and mock payment extension pages.
-- Add selector repair when a target selector stops matching.
-- Add before/after preview and per-rule toggles.
-- Move OpenRouter calls to a backend before production so user API keys are not stored in the browser extension.
+MIT licensed.
