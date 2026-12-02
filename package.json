@@ -9,7 +9,8 @@
   },
   "files": [
     "bridge",
-    "shared"
+    "shared",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20"
@@ -18,7 +19,9 @@
     "build": "node scripts/build.mjs",
     "build:zip": "node scripts/build.mjs --zip",
     "test": "vitest run",
-    "bridge": "node bridge/cli.js"
+    "bridge": "node bridge/cli.js",
+    "e2e": "node tests/e2e/run.mjs",
+    "e2e:byok": "node tests/e2e/byok.mjs"
   },
   "repository": {
     "type": "git",
