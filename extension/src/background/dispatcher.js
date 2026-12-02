@@ -1,0 +1,133 @@
+// Runs any tool from shared/tools.js. `run` always resolves with an MCP-shaped result.
+
+import { TOOLS_BY_NAME, TOOL_NAMES, errorResult, textResult, untrusted } from "../../../shared/tools.js";
+import { scopeMatches } from "../../../shared/modification.js";
+import { RPC } from "../common/messages.js";
+import { formatErrors } from "../common/storage.js";
+import { TabError, createTabMessenger, isWebUrl } from "./tab-messaging.js";
+
+const ACTIVATE_DELAY_MS = 250;
+
+export function createDispatcher({ browser, store, delay = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  const { tabs, windows } = browser;
+  const messenger = createTabMessenger(browser);
+
+  async function activeTab() {
+    const [focused] = await tabs.query({ active: true, lastFocusedWindow: true, windowType: "normal" });
+    if (focused) return focused;
+    const [any] = await tabs.query({ active: true, windowType: "normal" });
+    return any;
+  }
+
+  /** The tab a tool should act on: `tabId` if given, otherwise what the user is looking at. */
+  async function resolveTab(tabId) {
+    let tab;
+    if (tabId == null) {
+      tab = await activeTab();
+    } else {
+      if (!Number.isInteger(tabId)) throw new TabError("tabId must be an integer from list_tabs.");
+      tab = await tabs.get(tabId).catch(() => null);
+      if (!tab) throw new TabError(`There is no tab with id ${tabId}. Call list_tabs to see the open tabs.`);
+    }
+    if (!tab) throw new TabError("No browser window is open.");
+    if (!isWebUrl(tab.url)) {
+      throw new TabError(
+        "That tab is a browser page or a blank tab, not a website, so Perso XXL cannot change it. " +
+          "Open a website in the tab (or pass another tabId from list_tabs).",
+      );
+    }
+    return tab;
+  }
+
+  const handlers = {
+    async list_tabs() {
+      const active = await activeTab();
+      const open = (await tabs.query({})).filter((t) => isWebUrl(t.url));
+      const list = open.map((t) => ({ id: t.id, title: t.title ?? "", url: t.url, active: t.id === active?.id }));
+      return textResult(untrusted(JSON.stringify(list, null, 2)));
+    },
+
+    async screenshot({ tabId, activate }) {
+      const tab = await resolveTab(tabId);
+      if (!tab.active) {
+        if (!activate) {
+          throw new TabError(
+            "That tab is in the background, so there is nothing visible to capture. " +
+              "Call screenshot again with activate: true, or ask the user to switch to it.",
+          );
+        }
+        await tabs.update(tab.id, { active: true });
+        await windows.update(tab.windowId, { focused: true });
+        await delay(ACTIVATE_DELAY_MS);
+      }
+      let dataUrl;
+      try {
+        dataUrl = await tabs.captureVisibleTab(tab.windowId, { format: "png" });
+      } catch (error) {
+        throw new TabError(`Could not capture the tab (${error?.message ?? error}). Is its window minimized?`);
+      }
+      return { content: [{ type: "image", data: dataUrl.replace(/^data:image\/png;base64,/, ""), mimeType: "image/png" }] };
+    },
+
+    async save_modification({ tabId, id, modification }) {
+      const result = await store.save(modification ?? {}, id);
+      if (!result.ok) return errorResult(`Not saved: ${formatErrors(result.errors)}`);
+      const { value, warnings } = result;
+      // Other tabs pick the change up through storage.onChanged; the preview on this one is now redundant.
+      await clearPreview(tabId);
+      const open = (await tabs.query({})).filter((t) => isWebUrl(t.url) && scopeMatches(value.scope, t.url));
+      const lines = [
+        `Saved "${value.title}" (id ${value.id}). It now applies in ${open.length} open tab(s) and on every future visit to ${value.scope.host}.`,
+        ...warnings.map((w) => `Warning: ${w}`),
+      ];
+      return textResult(lines.join("\n"));
+    },
+
+    async list_modifications({ host }) {
+      const mods = await store.list({ host: typeof host === "string" && host ? host : undefined });
+      return textResult(mods.length ? JSON.stringify(mods, null, 2) : "No saved modifications.");
+    },
+
+    async set_modification_enabled({ id, enabled }) {
+      const mod = await store.setEnabled(id, enabled);
+      if (!mod) return errorResult(`No saved modification has id "${id}".`);
+      return textResult(`"${mod.title}" is now ${mod.enabled ? "on" : "off"}.`);
+    },
+
+    async delete_modification({ id }) {
+      const mod = await store.remove(id);
+      if (!mod) return errorResult(`No saved modification has id "${id}".`);
+      return textResult(`Deleted "${mod.title}".`);
+    },
+  };
+
+  /** Best effort: the tab may be gone or off limits, which does not matter here. */
+  async function clearPreview(tabId) {
+    try {
+      const tab = await resolveTab(tabId);
+      await messenger.send(tab.id, { type: RPC.CONTENT_TOOL, name: "clear_preview", args: {} });
+    } catch {
+      // ignored on purpose
+    }
+  }
+
+  async function callContent(name, args) {
+    const tab = await resolveTab(args.tabId);
+    const result = await messenger.send(tab.id, { type: RPC.CONTENT_TOOL, name, args });
+    if (!result?.content) throw new TabError("The page did not answer. Reload the tab and try again.");
+    return result;
+  }
+
+  async function run(name, args) {
+    const tool = TOOLS_BY_NAME[name];
+    if (!tool) return errorResult(`Unknown tool "${name}". Available tools: ${TOOL_NAMES.join(", ")}.`);
+    const input = args && typeof args === "object" ? args : {};
+    try {
+      return tool.runsIn === "content" ? await callContent(name, input) : await handlers[name](input);
+    } catch (error) {
+      return errorResult(error instanceof TabError ? error.message : `Perso XXL hit an unexpected error: ${error?.message ?? error}`);
+    }
+  }
+
+  return { run, resolveTab };
+}

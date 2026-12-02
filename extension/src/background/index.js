@@ -1,0 +1,124 @@
+// Background entry (service worker in Chrome, event page in Firefox).
+// Listeners are registered synchronously at top level so a restarted worker handles the event that woke it.
+
+import { AGENT_PORT, RPC } from "../common/messages.js";
+import { isConfigured } from "../common/providers.js";
+import { createStore } from "../common/storage.js";
+import { createAgentRunner } from "./agent-runner.js";
+import { createBridgeClient } from "./bridge-client.js";
+import { createDispatcher } from "./dispatcher.js";
+import { createHistory } from "./history.js";
+import { createTabMessenger, isWebUrl } from "./tab-messaging.js";
+
+const RESCAN_ALARM = "pxxl-rescan";
+const RESCAN_PERIOD_MINUTES = 0.5;
+/** Never keep a panel waiting on a slow bridge scan. */
+const SCAN_WAIT_MS = 1500;
+
+const manifest = chrome.runtime.getManifest();
+const store = createStore();
+const dispatcher = createDispatcher({ browser: chrome, store });
+const messenger = createTabMessenger(chrome);
+const history = createHistory();
+const bridges = createBridgeClient({
+  dispatcher,
+  extensionVersion: manifest.version,
+  browserName: globalThis.browser?.runtime?.getBrowserInfo ? "firefox" : "chrome",
+});
+const runner = createAgentRunner({ store, history, dispatcher, bridges });
+
+const scanBriefly = () => Promise.race([bridges.scan(), new Promise((resolve) => setTimeout(resolve, SCAN_WAIT_MS))]);
+
+async function togglePanel(tab) {
+  try {
+    if (!isWebUrl(tab?.url)) throw new Error("not a website");
+    await messenger.send(tab.id, { type: RPC.TOGGLE_PANEL });
+  } catch {
+    // Browser pages cannot host the panel; the settings page is the next best place.
+    chrome.runtime.openOptionsPage();
+  }
+}
+
+chrome.action.onClicked.addListener(togglePanel);
+
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command !== "toggle-panel") return;
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (tab) togglePanel(tab);
+});
+
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason === "install") chrome.runtime.openOptionsPage();
+});
+
+chrome.alarms.get(RESCAN_ALARM).then((alarm) => {
+  if (!alarm) chrome.alarms.create(RESCAN_ALARM, { periodInMinutes: RESCAN_PERIOD_MINUTES });
+});
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === RESCAN_ALARM) bridges.scan();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => history.clear(tabId));
+
+// A newly started agent's bridge is otherwise found only on the 30 s alarm; also look whenever
+// the user moves around the browser (throttled: a scan opens one socket per port).
+const ACTIVITY_SCAN_MIN_GAP_MS = 5000;
+let lastActivityScan = 0;
+function scanOnActivity() {
+  if (Date.now() - lastActivityScan < ACTIVITY_SCAN_MIN_GAP_MS) return;
+  lastActivityScan = Date.now();
+  bridges.scan();
+}
+chrome.tabs.onActivated.addListener(scanOnActivity);
+chrome.tabs.onUpdated.addListener((_tabId, change) => {
+  if (change.status === "complete") scanOnActivity();
+});
+chrome.windows.onFocusChanged.addListener(scanOnActivity);
+
+const bridgeStatus = () => ({ bridges: bridges.status() });
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  switch (message?.type) {
+    case RPC.PANEL_OPENED:
+      bridges.scan();
+      store.getSettings().then((settings) =>
+        sendResponse({ configured: isConfigured(settings) && Boolean(settings.provider), provider: settings.provider, ...bridgeStatus() }),
+      );
+      return true;
+    case RPC.BRIDGE_RESCAN:
+      scanBriefly().then(() => sendResponse(bridgeStatus()));
+      return true;
+    case RPC.BRIDGE_STATUS:
+      sendResponse(bridgeStatus());
+      return false;
+    case RPC.CLEAR_CHAT:
+      if (sender.tab) history.clear(sender.tab.id);
+      return false;
+    case RPC.OPEN_OPTIONS:
+      chrome.runtime.openOptionsPage();
+      return false;
+    default:
+      return false;
+  }
+});
+
+// One port per chat message: the panel posts {type:"run", text} or {type:"cancel"}; events stream back.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== AGENT_PORT || !port.sender?.tab) return;
+  const tab = port.sender.tab;
+  const abort = new AbortController();
+  const emit = (event) => {
+    try {
+      port.postMessage(event);
+    } catch {
+      abort.abort();
+    }
+  };
+  port.onDisconnect.addListener(() => abort.abort());
+  port.onMessage.addListener((message) => {
+    if (message?.type === "cancel") abort.abort();
+    else if (message?.type === "run" && typeof message.text === "string") runner.run({ tab, text: message.text, signal: abort.signal, emit });
+  });
+});
+
+bridges.scan();

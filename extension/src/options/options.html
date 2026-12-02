@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Perso XXL settings</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <header class="top">
+      <img src="../assets/logo.png" alt="" width="44" height="44">
+      <div>
+        <h1>Perso XXL</h1>
+        <p class="tagline">Change how any website looks by describing it.</p>
+      </div>
+    </header>
+
+    <section id="permission" class="banner" hidden>
+      <div>
+        <strong>One more step</strong>
+        <p>Perso XXL needs your permission to work on websites. Nothing is read or sent anywhere unless you ask for a change.</p>
+      </div>
+      <button id="allow-sites" type="button" class="primary">Allow Perso XXL on all websites</button>
+    </section>
+
+    <section class="card" id="welcome">
+      <h2>How it works</h2>
+      <ol>
+        <li>Pick how Perso XXL thinks below.</li>
+        <li>Open any website and click the Perso XXL button in the toolbar (or press <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>).</li>
+        <li>Type what you want, like <em>“hide Shorts”</em>. It is saved and applied every time you visit.</li>
+      </ol>
+    </section>
+
+    <section class="card" aria-labelledby="ai-title">
+      <h2 id="ai-title">Your AI</h2>
+      <div class="choices" role="radiogroup" aria-label="Which AI should Perso XXL use?">
+        <label class="choice"><input type="radio" name="mode" value="api"><span><strong>My own API key</strong><small>OpenRouter, OpenAI, Gemini or any compatible service</small></span></label>
+        <label class="choice"><input type="radio" name="mode" value="claude"><span><strong>Claude Code on this computer</strong><small>Uses the plan you already have</small></span></label>
+        <label class="choice"><input type="radio" name="mode" value="codex"><span><strong>Codex on this computer</strong><small>Uses the plan you already have</small></span></label>
+      </div>
+
+      <div id="api-fields" class="fields">
+        <label>Provider
+          <select id="provider"></select>
+        </label>
+        <label id="base-url-field" hidden>Base URL
+          <input id="base-url" type="url" placeholder="http://localhost:11434/v1" autocomplete="off" spellcheck="false">
+        </label>
+        <label>API key <a id="key-link" href="#" target="_blank" rel="noopener" hidden>Get a key</a>
+          <input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key">
+        </label>
+        <label>Model
+          <input id="model" list="model-list" autocomplete="off" spellcheck="false">
+          <datalist id="model-list"></datalist>
+        </label>
+        <div class="row">
+          <button id="test" type="button">Test</button>
+          <span id="test-result" role="status"></span>
+        </div>
+        <p class="hint">Your key stays in this browser and is only sent to the provider you chose.</p>
+      </div>
+
+      <div id="local-fields" class="fields" hidden>
+        <p id="local-status" role="status"></p>
+        <p>Local AIs run through a small helper. Open a terminal, run this, and leave it open while you use the panel:</p>
+        <div class="command"><code id="serve-command"></code><button type="button" data-copy="#serve-command">Copy</button></div>
+      </div>
+      <p id="saved" class="saved" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card" aria-labelledby="agent-title">
+      <h2 id="agent-title">Use from your AI agent</h2>
+      <p>Already use Claude Code, Codex, Cursor or another MCP-capable agent? Let it drive Perso XXL directly, with no API key.</p>
+      <p><span id="bridge-pill" class="pill">Checking…</span> <button id="rescan" type="button" class="link">Check again</button></p>
+      <p>Easiest: run this once in a terminal. It connects every agent it finds.</p>
+      <div class="command"><code id="setup-command"></code><button type="button" data-copy="#setup-command">Copy</button></div>
+      <details>
+        <summary>Set it up by hand</summary>
+        <p>Claude Code</p>
+        <div class="command"><code id="claude-command"></code><button type="button" data-copy="#claude-command">Copy</button></div>
+        <p>Codex</p>
+        <div class="command"><code id="codex-command"></code><button type="button" data-copy="#codex-command">Copy</button></div>
+        <p>Any other agent (MCP settings JSON)</p>
+        <div class="command"><pre id="mcp-json"></pre><button type="button" data-copy="#mcp-json">Copy</button></div>
+      </details>
+    </section>
+
+    <section class="card" aria-labelledby="mods-title">
+      <h2 id="mods-title">Your changes</h2>
+      <div class="row">
+        <button id="export" type="button">Export all</button>
+        <button id="import" type="button">Import…</button>
+        <input id="import-file" type="file" accept="application/json,.json" hidden>
+        <span id="transfer-result" role="status"></span>
+      </div>
+      <div id="mods"></div>
+    </section>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>
