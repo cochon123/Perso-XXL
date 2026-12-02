@@ -1,5 +1,4 @@
-const extensionPanel = document.getElementById('perso-xxl-panel');
-const qs = (selector) => (extensionPanel ? extensionPanel.querySelector(selector) : document.querySelector(selector));
+const qs = (selector) => document.querySelector(selector);
 const aiInput = qs('#ai-input');
 const attachToggle = qs('#attach-toggle');
 const attachMenu = qs('#attach-menu');
@@ -12,20 +11,7 @@ const inputStatus = qs('#input-status');
 const statusLabel = qs('#status-label');
 const statusLine = qs('#status-line');
 const statusDots = qs('#status-dots');
-const controlSections = document.getElementById('control-sections');
-const exportOutput = document.getElementById('export-output');
-const copyBtn = document.getElementById('copy-btn');
-const resetBtn = document.getElementById('reset-btn');
-const controlSearch = document.getElementById('control-search');
 const toast = qs('#toast');
-
-const isPlayground = Boolean(controlSections);
-const hostApi = () => {
-  if (window.PersoDemo?.enabled) return window.PersoDemo;
-  if (window.PersoExtension?.enabled) return window.PersoExtension;
-  return null;
-};
-const isEmbedded = () => Boolean(hostApi());
 
 if (!aiInput) {
   // Page has no ai-input markup — skip initialization.
@@ -38,19 +24,18 @@ const tokenStore = new Map();
 
 let tokenCounter = 0;
 
-let exportFormat = 'css';
 let toastTimer;
 /** @type {Range | null} */
 let savedEditorRange = null;
 
 const LOADING_MESSAGES = [
-  'analysing your intent',
-  'thinking about the next step',
-  'considering edge case',
-  'finalising the result',
+  'reading the page',
+  'picking the right elements',
+  'writing the change',
+  'applying it',
 ];
-const LOADING_DURATION_MS = 10000;
-const LOADING_MESSAGE_INTERVAL_MS = 2000;
+const LOADING_DURATION_MS = 3600;
+const LOADING_MESSAGE_INTERVAL_MS = 1200;
 
 let loadingInterval = null;
 let loadingFinishTimeout = null;
@@ -58,336 +43,8 @@ let loadingMessageIndex = 0;
 let isLoading = false;
 let isDone = false;
 
-const CONTROL_GROUPS = [
-  {
-    title: 'Stack',
-    controls: [
-      { key: '--ci-stack-gap', label: 'Section gap', type: 'range', min: 0, max: 24, step: 1, unit: 'px' },
-    ],
-  },
-  {
-    title: 'Chat history',
-    controls: [
-      { key: '--ci-bubble-gap', label: 'Bubble gap', type: 'range', min: 0, max: 20, step: 1, unit: 'px' },
-      { key: '--ci-bubble-padding-x', label: 'Padding X', type: 'range', min: 4, max: 24, step: 1, unit: 'px' },
-      { key: '--ci-bubble-padding-y', label: 'Padding Y', type: 'range', min: 4, max: 20, step: 1, unit: 'px' },
-      { key: '--ci-bubble-user-bg', label: 'User bg', type: 'color', default: '#2a111e' },
-      { key: '--ci-bubble-user-border', label: 'User border', type: 'color-alpha', default: 'rgba(255, 45, 122, 0.36)' },
-      { key: '--ci-bubble-assistant-bg', label: 'Assistant bg', type: 'color-alpha', default: 'rgba(255, 255, 255, 0.08)' },
-      { key: '--ci-bubble-assistant-border', label: 'Assistant border', type: 'color-alpha', default: 'rgba(255, 255, 255, 0.1)' },
-      { key: '--ci-bubble-assistant-text', label: 'Assistant text', type: 'color-alpha', default: 'rgba(250, 248, 249, 0.82)' },
-    ],
-  },
-  {
-    title: 'Composer layout',
-    controls: [
-      { key: '--ai-width', label: 'Width', type: 'range', min: 320, max: 720, step: 4, unit: 'px' },
-      { key: '--ai-height', label: 'Height', type: 'range', min: 40, max: 72, step: 2, unit: 'px' },
-      { key: '--ai-gap', label: 'Gap', type: 'range', min: 0, max: 20, step: 1, unit: 'px' },
-      { key: '--ai-radius', label: 'Border radius', type: 'range', min: 0, max: 32, step: 1, unit: 'px' },
-      { key: '--ai-border-width', label: 'Border width', type: 'range', min: 0, max: 4, step: 1, unit: 'px' },
-      { key: '--ai-margin', label: 'Margin', type: 'range', min: 0, max: 40, step: 2, unit: 'px' },
-    ],
-  },
-  {
-    title: 'Spacing',
-    controls: [
-      { key: '--ai-padding-x', label: 'Padding X', type: 'range', min: 0, max: 24, step: 1, unit: 'px' },
-      { key: '--ai-padding-y', label: 'Padding Y', type: 'range', min: 0, max: 20, step: 1, unit: 'px' },
-    ],
-  },
-  {
-    title: 'Colors',
-    controls: [
-      { key: '--ai-bg', label: 'Background', type: 'color-alpha', default: 'rgba(22, 14, 20, 0.72)' },
-      { key: '--ai-border', label: 'Border', type: 'color-alpha', default: 'rgba(255, 45, 122, 0.22)' },
-      { key: '--ai-text', label: 'Text', type: 'color', default: '#faf8f9' },
-      { key: '--ai-placeholder', label: 'Placeholder', type: 'color-alpha', default: 'rgba(250, 248, 249, 0.38)' },
-      { key: '--ai-accent', label: 'Accent', type: 'color', default: '#ff2d7a' },
-      { key: '--ai-accent-hover', label: 'Accent hover', type: 'color', default: '#ff6ba8' },
-      { key: '--ai-btn-bg', label: 'Button bg', type: 'color-alpha', default: 'rgba(255, 255, 255, 0.06)' },
-      { key: '--ai-btn-bg-hover', label: 'Button hover', type: 'color-alpha', default: 'rgba(255, 45, 122, 0.18)' },
-      { key: '--ai-send-bg', label: 'Send bg', type: 'color', default: '#ff2d7a' },
-      { key: '--ai-send-bg-hover', label: 'Send hover', type: 'color', default: '#ff2e85' },
-      { key: '--ai-send-icon', label: 'Send icon', type: 'color', default: '#fef6f6' },
-      { key: '--ai-menu-bg', label: 'Menu bg', type: 'color-alpha', default: 'rgba(18, 10, 16, 0.96)' },
-      { key: '--ai-menu-border', label: 'Menu border', type: 'color-alpha', default: 'rgba(255, 45, 122, 0.2)' },
-      { key: '--ai-focus-ring', label: 'Focus ring', type: 'color-alpha', default: 'rgba(200, 65, 115, 0)' },
-    ],
-  },
-  {
-    title: 'Typography',
-    controls: [
-      { key: '--ai-font-size', label: 'Font size', type: 'range', min: 12, max: 20, step: 1, unit: 'px' },
-      { key: '--ai-font-weight', label: 'Font weight', type: 'range', min: 300, max: 700, step: 100, unit: '' },
-    ],
-  },
-  {
-    title: 'Buttons & icons',
-    controls: [
-      { key: '--ai-btn-size', label: 'Button size', type: 'range', min: 32, max: 52, step: 2, unit: 'px' },
-      { key: '--ai-icon-size', label: 'Icon size', type: 'range', min: 14, max: 24, step: 1, unit: 'px' },
-    ],
-  },
-  {
-    title: 'Revert icon',
-    controls: [
-      { key: '--ai-revert-size', label: 'Size', type: 'range', min: 10, max: 28, step: 1, unit: 'px' },
-      { key: '--ai-revert-stroke', label: 'Thickness', type: 'range', min: 0, max: 2.5, step: 0.1, unit: '' },
-      { key: '--ai-revert-x', label: 'Offset X', type: 'range', min: -6, max: 6, step: 0.5, unit: 'px' },
-      { key: '--ai-revert-y', label: 'Offset Y', type: 'range', min: -6, max: 6, step: 0.5, unit: 'px' },
-    ],
-  },
-  {
-    title: 'Effects',
-    controls: [
-      { key: '--ai-shadow-blur', label: 'Shadow blur', type: 'range', min: 0, max: 64, step: 2, unit: 'px' },
-      { key: '--ai-shadow-spread', label: 'Shadow spread', type: 'range', min: 0, max: 20, step: 1, unit: 'px' },
-      { key: '--ai-shadow-opacity', label: 'Shadow opacity', type: 'range', min: 0, max: 1, step: 0.05, unit: '' },
-      { key: '--ai-backdrop-blur', label: 'Backdrop blur', type: 'range', min: 0, max: 32, step: 2, unit: 'px' },
-      { key: '--ai-glow-opacity', label: 'Glow opacity', type: 'range', min: 0, max: 1, step: 0.05, unit: '' },
-      { key: '--ai-focus-ring-width', label: 'Focus ring width', type: 'range', min: 0, max: 6, step: 1, unit: 'px' },
-      { key: '--ai-transition', label: 'Transition', type: 'range', min: 80, max: 500, step: 10, unit: 'ms' },
-    ],
-  },
-  {
-    title: 'Toggles',
-    controls: [
-      { key: '--ai-glass', label: 'Glass effect (backdrop)', type: 'toggle', cssKey: '--ai-backdrop-blur', on: 16, off: 0 },
-      { key: '--ai-shadow-enabled', label: 'Drop shadow', type: 'toggle', cssKey: '--ai-shadow-blur', on: 32, off: 0 },
-      { key: '--ai-glow-enabled', label: 'Ambient glow', type: 'toggle', cssKey: '--ai-glow-opacity', on: 0.45, off: 0 },
-    ],
-  },
-];
-
-/** @type {Map<string, { control: object, input: HTMLElement, valueEl?: HTMLElement }>} */
-const controlRegistry = new Map();
-
-function parseRgba(str) {
-  const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-  if (!m) return { r: 255, g: 45, b: 122, a: 1 };
-  return { r: +m[1], g: +m[2], b: +m[3], a: m[4] !== undefined ? +m[4] : 1 };
-}
-
-function rgbaToHex({ r, g, b }) {
-  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
-}
-
-function hexToRgb(hex) {
-  const h = hex.replace('#', '');
-  return {
-    r: parseInt(h.slice(0, 2), 16),
-    g: parseInt(h.slice(2, 4), 16),
-    b: parseInt(h.slice(4, 6), 16),
-  };
-}
-
 function getCssValue(key) {
   return getComputedStyle(document.documentElement).getPropertyValue(key).trim();
-}
-
-function setCssValue(key, value) {
-  document.documentElement.style.setProperty(key, value);
-  if (isPlayground) updateExport();
-}
-
-function formatDisplayValue(control, raw) {
-  if (control.type === 'range') {
-    const n = parseFloat(raw);
-    if (control.unit === 'ms') return `${n}ms`;
-    if (control.unit === 'px') return `${n}px`;
-    if (control.key === '--ai-font-weight') return String(n);
-    if (control.key === '--ai-shadow-opacity' || control.key === '--ai-glow-opacity') return n.toFixed(2);
-    if (control.key === '--ai-revert-stroke') return n.toFixed(2);
-    return String(raw);
-  }
-  return raw;
-}
-
-function buildControls() {
-  controlSections.innerHTML = '';
-
-  CONTROL_GROUPS.forEach((group, gi) => {
-    const section = document.createElement('details');
-    section.className = 'control-section';
-    section.open = gi < 3;
-
-    const summary = document.createElement('summary');
-    summary.textContent = group.title;
-    section.appendChild(summary);
-
-    const body = document.createElement('div');
-    body.className = 'control-section-body';
-
-    group.controls.forEach((control) => {
-      const row = document.createElement('div');
-      row.className = 'control-row';
-      row.dataset.search = `${control.label} ${control.key}`.toLowerCase();
-
-      if (control.type === 'range') {
-        const parsed = parseFloat(getCssValue(control.key));
-        const current = Number.isFinite(parsed) ? parsed : control.min;
-        const label = document.createElement('label');
-        label.textContent = control.label;
-        label.setAttribute('for', control.key);
-
-        const valueEl = document.createElement('span');
-        valueEl.className = 'control-value';
-        valueEl.textContent = formatDisplayValue(control, current);
-
-        const input = document.createElement('input');
-        input.type = 'range';
-        input.id = control.key;
-        input.min = control.min;
-        input.max = control.max;
-        input.step = control.step;
-        input.value = current;
-
-        input.addEventListener('input', () => {
-          setCssValue(control.key, input.value);
-          valueEl.textContent = formatDisplayValue(control, input.value);
-        });
-
-        row.append(label, valueEl, input);
-        controlRegistry.set(control.key, { control, input, valueEl });
-      }
-
-      if (control.type === 'color' || control.type === 'color-alpha') {
-        const label = document.createElement('label');
-        label.textContent = control.label;
-
-        const current = getCssValue(control.key) || control.default;
-        const parsed = parseRgba(current.startsWith('#') ? (() => {
-          const rgb = hexToRgb(current);
-          return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 1)`;
-        })() : current);
-
-        const colorInput = document.createElement('input');
-        colorInput.type = 'color';
-        colorInput.value = rgbaToHex(parsed);
-
-        const alphaRow = document.createElement('div');
-        alphaRow.className = 'control-row';
-        alphaRow.style.marginTop = '-4px';
-
-        const alphaLabel = document.createElement('label');
-        alphaLabel.textContent = 'Opacity';
-
-        const alphaValue = document.createElement('span');
-        alphaValue.className = 'control-value';
-        alphaValue.textContent = parsed.a.toFixed(2);
-
-        const alphaInput = document.createElement('input');
-        alphaInput.type = 'range';
-        alphaInput.min = 0;
-        alphaInput.max = 1;
-        alphaInput.step = 0.01;
-        alphaInput.value = parsed.a;
-
-        const applyColor = () => {
-          const rgb = hexToRgb(colorInput.value);
-          const a = parseFloat(alphaInput.value);
-          const css = control.type === 'color' && a >= 1
-            ? colorInput.value
-            : `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${a})`;
-          setCssValue(control.key, css);
-          alphaValue.textContent = a.toFixed(2);
-        };
-
-        colorInput.addEventListener('input', applyColor);
-        alphaInput.addEventListener('input', applyColor);
-
-        if (control.type === 'color') {
-          alphaRow.hidden = true;
-        }
-
-        alphaRow.append(alphaLabel, alphaValue, alphaInput);
-        row.append(label, colorInput, alphaRow);
-        controlRegistry.set(control.key, { control, input: colorInput });
-      }
-
-      if (control.type === 'toggle') {
-        const toggle = document.createElement('label');
-        toggle.className = 'control-toggle';
-
-        const span = document.createElement('span');
-        span.textContent = control.label;
-
-        const input = document.createElement('input');
-        input.type = 'checkbox';
-        const cssKey = control.cssKey;
-        const current = parseFloat(getCssValue(cssKey));
-        input.checked = current === control.on;
-
-        input.addEventListener('change', () => {
-          setCssValue(cssKey, input.checked ? control.on : control.off);
-          const linked = controlRegistry.get(cssKey);
-          if (linked?.input?.type === 'range') {
-            linked.input.value = input.checked ? control.on : control.off;
-            if (linked.valueEl) {
-              linked.valueEl.textContent = formatDisplayValue(linked.control, linked.input.value);
-            }
-          }
-        });
-
-        toggle.append(span, input);
-        row.appendChild(toggle);
-        controlRegistry.set(control.key, { control, input });
-      }
-
-      body.appendChild(row);
-    });
-
-    section.appendChild(body);
-    controlSections.appendChild(section);
-  });
-}
-
-function findControl(key) {
-  for (const group of CONTROL_GROUPS) {
-    const found = group.controls.find((c) => c.key === key);
-    if (found) return found;
-  }
-  return null;
-}
-
-function formatVarForExport(key, val) {
-  const control = findControl(key);
-  if (!control || control.type === 'color' || control.type === 'color-alpha') return val;
-  if (control.unit === 'px') return `${val}px`;
-  if (control.unit === 'ms') return `${val}ms`;
-  return val;
-}
-
-function getAllCssVars() {
-  const vars = {};
-  CONTROL_GROUPS.forEach((group) => {
-    group.controls.forEach((control) => {
-      if (control.type === 'toggle') return;
-      const raw = getCssValue(control.key) || control.default || '';
-      vars[control.key] = formatVarForExport(control.key, raw);
-    });
-  });
-  return vars;
-}
-
-function buildCssExport(vars) {
-  const lines = [':root {'];
-  Object.entries(vars).forEach(([key, val]) => {
-    lines.push(`  ${key}: ${val};`);
-  });
-  lines.push('}');
-  return lines.join('\n');
-}
-
-function buildJsonExport(vars) {
-  return JSON.stringify({ component: 'chat-interface', cssVariables: vars }, null, 2);
-}
-
-function updateExport() {
-  if (!exportOutput) return;
-  const vars = getAllCssVars();
-  exportOutput.textContent = exportFormat === 'css' ? buildCssExport(vars) : buildJsonExport(vars);
 }
 
 function showToast(message) {
@@ -414,27 +71,7 @@ function closeMenu() {
 
 function openDashboard() {
   closeMenu();
-  const api = hostApi();
-  if (api?.openDashboard) {
-    api.openDashboard();
-    return;
-  }
-
-  const extensionApi = globalThis.browser || globalThis.chrome;
-  if (extensionApi?.runtime?.sendMessage) {
-    try {
-      const result = extensionApi.runtime.sendMessage({ type: 'PERSO_OPEN_DASHBOARD' });
-      if (result?.catch) result.catch(() => {});
-    } catch (_error) {}
-    return;
-  }
-
-  if (isPlayground) {
-    window.open('../dashboard/index.html', '_blank', 'noopener');
-    return;
-  }
-
-  showToast('Dashboard is available in the extension.');
+  showToast('The dashboard lives in the extension.');
 }
 
 function toggleMenu() {
@@ -928,24 +565,8 @@ function simulatePick() {
   closeMenu();
 }
 
-async function handlePickAction() {
-  if (!isEmbedded()) {
-    simulatePick();
-    return;
-  }
-
-  saveEditorCaret();
-  closeMenu();
-
-  try {
-    const api = hostApi();
-    const element = await api.pickElement();
-    const label = api.formatElementLabel(element);
-    insertToken({ type: 'pick', label, element });
-    showToast(`Element selected — ${label}`);
-  } catch {
-    savedEditorRange = null;
-  }
+function handlePickAction() {
+  simulatePick();
 }
 
 function handleImageSelect(file) {
@@ -1117,15 +738,7 @@ function appendAssistantBubble(text) {
 }
 
 function recordAssistantFeedback(payload) {
-  const api = hostApi();
-  if (api?.onFeedback) {
-    api.onFeedback(payload)
-      .then(() => showToast('Feedback saved'))
-      .catch(() => showToast('Feedback saved locally'));
-    return;
-  }
-
-  showToast(`Feedback recorded: ${payload.feedback === 'like' ? 'thumbs up' : 'thumbs down'}`);
+  showToast(payload.feedback === 'like' ? 'Thanks for the thumbs up!' : 'Noted — thanks for the feedback.');
 }
 
 function restoreEditorSnapshot(snapshot, tokens = []) {
@@ -1221,32 +834,6 @@ function enterLoadingState(snapshot, { autoFinish = true } = {}) {
   }
 }
 
-function abortLoadingState(message, restorePayload) {
-  clearInterval(loadingInterval);
-  clearTimeout(loadingFinishTimeout);
-  loadingInterval = null;
-  loadingFinishTimeout = null;
-  isLoading = false;
-  isDone = false;
-  aiInput.dataset.state = 'idle';
-  delete aiInput.dataset.statusDone;
-  promptEditor.contentEditable = 'true';
-  attachToggle.disabled = false;
-  attachToggle.setAttribute('aria-label', 'Add attachment');
-  sendBtn.disabled = true;
-  inputStatus.hidden = true;
-  sentList.innerHTML = '';
-  gsap.set(statusLine, { y: 0, opacity: 1 });
-  if (restorePayload) {
-    restoreEditorSnapshot(restorePayload.snapshot, restorePayload.tokens);
-  } else {
-    syncEditorEmptyState();
-    updateLayoutMode();
-    updateSendState();
-  }
-  showToast(message);
-}
-
 function finishLoadingSequence() {
   if (!isLoading) return;
   clearInterval(loadingInterval);
@@ -1256,17 +843,9 @@ function finishLoadingSequence() {
 
   const lastUserBubble = sentList.querySelector('.perso-xxl-chat-bubble--user:last-of-type');
   const promptText = lastUserBubble?.textContent?.replace(/\u200B/g, '').trim() || 'your request';
-  appendAssistantBubble(`Created modification: ${promptText}`);
-  resetComposerAfterSuccess();
-}
-
-function finishEmbeddedLoadingSequence() {
-  if (!isLoading) return;
-  clearInterval(loadingInterval);
-  clearTimeout(loadingFinishTimeout);
-  loadingInterval = null;
-  loadingFinishTimeout = null;
-  resetComposerAfterSuccess();
+  window.PersoDemo?.apply(promptText);
+  appendAssistantBubble('Done. Press the arrow to undo it.');
+  enterDoneState();
 }
 
 function enterDoneState() {
@@ -1279,28 +858,8 @@ function enterDoneState() {
   sendBtn.setAttribute('aria-label', 'Revert changes');
 }
 
-function resetComposerAfterSuccess() {
-  isLoading = false;
-  isDone = false;
-  aiInput.dataset.state = 'idle';
-  delete aiInput.dataset.statusDone;
-  inputStatus.hidden = true;
-  promptEditor.contentEditable = 'true';
-  attachToggle.disabled = false;
-  attachToggle.setAttribute('aria-label', 'Add attachment');
-  sendBtn.setAttribute('aria-label', 'Send prompt');
-  if (typeof gsap !== 'undefined') gsap.set(statusLine, { y: 0, opacity: 1 });
-  clearEditor();
-  syncEditorEmptyState();
-  updateLayoutMode();
-  updateSendState();
-  promptEditor.focus();
-}
-
 function revertChanges() {
-  if (isEmbedded()) {
-    hostApi().onRevert?.().catch(() => {});
-  }
+  window.PersoDemo?.revert();
   isDone = false;
   sentList.innerHTML = '';
   aiInput.dataset.state = 'idle';
@@ -1317,29 +876,6 @@ function revertChanges() {
   updateSendState();
 }
 
-function resetControls() {
-  document.documentElement.removeAttribute('style');
-  buildControls();
-  updateExport();
-  showToast('Reset to defaults');
-}
-
-function filterControls(query) {
-  const q = query.trim().toLowerCase();
-  document.querySelectorAll('.control-section').forEach((section) => {
-    const rows = section.querySelectorAll('.control-row');
-    let visible = 0;
-    rows.forEach((row) => {
-      const match = !q || row.dataset.search.includes(q);
-      row.hidden = !match;
-      if (match) visible += 1;
-    });
-    section.hidden = visible === 0;
-    if (q && visible > 0) section.open = true;
-  });
-}
-
-/* ── Event listeners ── */
 attachToggle.addEventListener('mousedown', (e) => {
   saveEditorCaret();
   e.preventDefault();
@@ -1483,81 +1019,10 @@ sendBtn.addEventListener('click', () => {
     gsap.fromTo(sendBtn, { scale: 1 }, { scale: 0.88, duration: 0.1, yoyo: true, repeat: 1, ease: 'power2.inOut' });
   }
 
-  if (isEmbedded()) {
-    enterLoadingState(snapshot, { autoFinish: false });
-    hostApi().onSend({ prompt, tokens })
-      .then(() => finishEmbeddedLoadingSequence())
-      .catch((error) => abortLoadingState(error.message || String(error), { snapshot, tokens }));
-    return;
-  }
-
   enterLoadingState(snapshot);
 });
 
-document.querySelectorAll('.export-tab').forEach((tab) => {
-  tab.addEventListener('click', () => {
-    document.querySelectorAll('.export-tab').forEach((t) => t.classList.remove('is-active'));
-    tab.classList.add('is-active');
-    exportFormat = tab.dataset.format;
-    updateExport();
-  });
-});
-
-if (copyBtn) {
-copyBtn.addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText(exportOutput.textContent);
-    copyBtn.classList.add('is-copied');
-    copyBtn.querySelector('span').textContent = 'Copied!';
-    showToast('Config copied to clipboard');
-    setTimeout(() => {
-      copyBtn.classList.remove('is-copied');
-      copyBtn.querySelector('span').textContent = 'Copy to clipboard';
-    }, 1800);
-  } catch {
-    exportOutput.focus();
-    document.execCommand('copy');
-    showToast('Select and copy manually');
-  }
-});
-}
-
-if (resetBtn) resetBtn.addEventListener('click', resetControls);
-if (controlSearch) controlSearch.addEventListener('input', () => filterControls(controlSearch.value));
-
-function seedPlaygroundComposer() {
-  if (!isPlayground || !promptEditor) return;
-  promptEditor.innerHTML = 'remove this and all other adds ';
-  const tokens = [
-    { type: 'pick', label: 'a.ytLockupViewModelContentImage' },
-    { type: 'pick', label: 'feed-ad-metadata-view-model' },
-  ];
-  tokens.forEach((stored) => {
-    const tokenId = `demo_${++tokenCounter}`;
-    tokenStore.set(tokenId, stored);
-    const token = document.createElement('span');
-    token.className = `ai-input__token${stored.type === 'pick' ? ' ai-input__token--pick' : ''}`;
-    token.contentEditable = 'false';
-    token.dataset.tokenId = tokenId;
-    token.dataset.tokenType = stored.type;
-    const labelEl = document.createElement('span');
-    labelEl.className = 'ai-input__token-label';
-    labelEl.textContent = stored.label;
-    token.appendChild(labelEl);
-    promptEditor.appendChild(document.createTextNode(' '));
-    promptEditor.appendChild(token);
-  });
-  syncEditorEmptyState();
-  updateLayoutMode();
-  updateSendState();
-}
-
 /* ── Init ── */
-if (isPlayground) {
-  buildControls();
-  updateExport();
-  seedPlaygroundComposer();
-}
 syncEditorEmptyState();
 updateLayoutMode({ animate: false });
 updateSendState();
@@ -1578,14 +1043,5 @@ requestAnimationFrame(() => {
   });
 });
 
-if (!prefersReducedMotion && isPlayground && typeof gsap !== 'undefined') {
-  gsap.from('.stage-eyebrow, .stage-title, .stage-desc', {
-    y: 24,
-    opacity: 0,
-    duration: 0.7,
-    stagger: 0.1,
-    ease: 'power3.out',
-  });
-}
 
 } /* end aiInput guard */

@@ -10,8 +10,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Chewy&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="chat-interface/component.css" />
-  <link rel="stylesheet" href="chat-interface/embedded.css" />
-  <link rel="stylesheet" href="styles.css?v=10" />
+    <link rel="stylesheet" href="styles.css?v=11" />
   <script>document.documentElement.classList.add('js');</script>
 </head>
 <body>
@@ -22,7 +21,7 @@
       <img src="perso-xxl-logo.png" width="40" height="40" alt="" class="nav-logo-mark" />
       <span class="nav-logo-text">Perso<span>XXL</span></span>
     </a>
-    <a href="#install" class="nav-cta">Get the extension</a>
+    <a href="https://github.com/cochon123/Perso-XXL/releases/latest" class="nav-cta" rel="noopener">Get the extension</a>
   </nav>
 
   <!-- Hero -->
@@ -49,7 +48,7 @@
       </div>
     </div>
     <div class="hero-content">
-      <p class="hero-eyebrow">Chrome extension · AI-powered</p>
+      <p class="hero-eyebrow">Browser extension · Chrome &amp; Firefox</p>
       <h1 class="hero-title">
         <span class="line">Make every app</span>
         <span class="line accent">truly yours.</span>
@@ -59,7 +58,7 @@
         without touching a single line of code.
       </p>
       <div class="hero-actions">
-        <a href="#install" class="btn btn-primary">Install free</a>
+        <a href="https://github.com/cochon123/Perso-XXL/releases/latest" class="btn btn-primary" rel="noopener">Get the extension</a>
         <a href="#personalize" class="btn btn-ghost">See it in action</a>
       </div>
     </div>
@@ -132,7 +131,7 @@
         <h2 class="section-title reveal">Personalization,<br />without the friction.</h2>
         <p class="body-text reveal">
           Pick an element, describe what you want, and watch the page transform.
-          Your layout plans save automatically — every visit feels exactly right.
+          Your changes save automatically — every visit feels exactly right.
         </p>
       </div>
       <div class="split-visual reveal">
@@ -154,7 +153,7 @@
   <!-- Productivity -->
   <section class="section productivity">
     <div class="productivity-bg">
-      <img src="https://picsum.photos/seed/productivity/1920/800" alt="" />
+      <img src="pictures/space_yt.webp" alt="" />
     </div>
     <div class="section-inner productivity-layout">
       <div class="productivity-content">
@@ -169,7 +168,7 @@
             <span class="feature-icon">⌘</span>
             <div>
               <strong>One shortcut away</strong>
-              <p>Press <kbd>Ctrl+Shift+P</kbd> anywhere. Describe. Done.</p>
+              <p>Press <kbd>Alt+Shift+P</kbd> anywhere. Describe. Done.</p>
             </div>
           </li>
           <li class="feature">
@@ -190,6 +189,16 @@
       </div>
 
       <div class="productivity-ai-wrap reveal">
+        <div class="demo-browser" id="demo-browser" aria-label="Demo: a website before and after a request">
+          <div class="demo-browser__bar" aria-hidden="true">
+            <span></span><span></span><span></span>
+            <div class="demo-browser__url">youtube.com</div>
+          </div>
+          <div class="demo-browser__stage">
+            <img class="demo-browser__img" src="pictures/Boring_yt.webp" alt="A plain, grey video site" width="1258" height="864" />
+            <img class="demo-browser__img demo-browser__img--after" id="demo-after" src="pictures/One-piece_yt.webp" alt="The same site, restyled with a One Piece theme" width="1296" height="864" />
+          </div>
+        </div>
         <div class="preview-stack" id="preview-stack">
           <div class="ai-sent-list" id="sent-list" aria-live="polite"></div>
 
@@ -326,8 +335,25 @@
         Perso XXL lives inside the browser you already use.
         Install it once, personalize everything — Gmail, Notion, Reddit, whatever you open daily.
       </p>
-      <a href="#" class="btn btn-primary btn-lg reveal">Add to Chrome — it's free</a>
-      <p class="fine-print reveal">Works on any http/https website · OpenRouter-powered AI</p>
+      <a href="https://github.com/cochon123/Perso-XXL/releases/latest" class="btn btn-primary btn-lg reveal" rel="noopener">Get the extension</a>
+      <div class="install-steps reveal">
+        <div class="install-card">
+          <h3>Chrome</h3>
+          <ol>
+            <li>Download the <code>.zip</code> from the latest release and unzip it.</li>
+            <li>Open <code>chrome://extensions</code> and switch on <strong>Developer mode</strong>.</li>
+            <li>Click <strong>Load unpacked</strong> and pick the unzipped folder.</li>
+          </ol>
+        </div>
+        <div class="install-card">
+          <h3>Firefox</h3>
+          <ol>
+            <li>Download the <code>.xpi</code> from the latest release, when one is available.</li>
+            <li>Open it in Firefox and accept the install prompt.</li>
+          </ol>
+        </div>
+      </div>
+      <p class="fine-print reveal">Works on any http/https website · Bring your own API key, or use your Claude / ChatGPT plan through the official CLIs</p>
     </div>
     <div class="floating-icons" aria-hidden="true">
       <div class="float-icon">✦</div>
@@ -337,22 +363,32 @@
     </div>
   </section>
 
+  <!-- Agent -->
+  <section class="section agent" id="agent">
+    <div class="section-inner centered">
+      <h2 class="section-title reveal">Use it from your AI agent.</h2>
+      <p class="body-text reveal">
+        Already live in Claude Code or Codex? Register Perso XXL once, then talk to your agent.
+      </p>
+      <div class="code-block reveal">
+        <code><span class="prompt">$</span> npx -y github:cochon123/Perso-XXL setup</code>
+      </div>
+      <p class="body-text reveal">
+        Then just ask: <em>"make YouTube less distracting."</em>
+        It runs on the Claude or ChatGPT plan you already have — no extra key needed.
+        Prefer the in-page chat? Use your own API key in the extension instead.
+      </p>
+    </div>
+  </section>
+
   <footer class="footer">
     <p>Perso XXL · Make every app truly yours.</p>
   </footer>
 
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/gsap.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/ScrollTrigger.min.js"></script>
-  <script src="config/env.js"></script>
-  <script src="content/logger.js"></script>
-  <script src="content/schema.js"></script>
-  <script src="content/openrouter-client.js"></script>
-  <script src="content/picker.js"></script>
-  <script src="content/dom-context.js"></script>
-  <script src="content/executor.js"></script>
-  <script src="content/ai-client.js"></script>
   <script src="demo.js"></script>
-  <script src="main.js?v=6"></script>
+  <script src="main.js?v=7"></script>
   <script src="hero-floats.js"></script>
   <script src="chat-interface/main.js"></script>
 </body>
