@@ -1,39 +1,44 @@
-// Wire protocol between the local bridge (node) and the browser extension.
-// Pure module: no DOM, no node APIs. See docs/ARCHITECTURE.md.
+// Wire protocol between the browser extension and its native messaging host (the helper), and between the
+// helper and the MCP servers agents launch. Pure module: no DOM, no node APIs. See docs/ARCHITECTURE.md.
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
-export const PORT_FIRST = 47820;
-export const PORT_LAST = 47829;
-export const PORTS = Array.from({ length: PORT_LAST - PORT_FIRST + 1 }, (_, i) => PORT_FIRST + i);
-export const HOST = "127.0.0.1";
+/** Native messaging host name: the manifest file name and what `runtime.connectNative` is given. */
+export const HOST_NAME = "io.github.cochon123.perso_xxl";
 
-export const PING_INTERVAL_MS = 20_000;
-/** How long a bridge waits for an extension to connect before failing a tool call. */
+/**
+ * Extension ids the browser may run the host for. The Chrome id is derived from the public `key` in
+ * extension/manifest.json (tests/native-install.test.js checks that they match).
+ */
+export const CHROME_EXTENSION_IDS = ["ehdapacolgofnacdlpiiempklfpjmoop"];
+export const FIREFOX_EXTENSION_ID = "perso-xxl@cochon123.github.io";
+
+/** Browsers refuse a host -> extension native message over 1 MiB. We stay well under it. */
+export const MAX_TO_EXTENSION_BYTES = 1_000_000;
+/** Largest extension -> host message the helper accepts (browsers allow up to 4 GiB). */
+export const MAX_FROM_EXTENSION_BYTES = 64 * 1024 * 1024;
+
+/** How long an MCP server waits for a browser to appear before failing a tool call. */
 export const EXTENSION_WAIT_MS = 40_000;
-/** How long a bridge waits for one tool call result. */
+/** How long an MCP server waits for one tool call result. */
 export const CALL_TIMEOUT_MS = 60_000;
-/** How long a bridge keeps a connection that has not completed the pairing handshake. */
+/** How long the helper keeps an IPC connection that has not presented the token. */
 export const AUTH_TIMEOUT_MS = 5_000;
 
-export const ALLOWED_ORIGIN_PREFIXES = ["chrome-extension://", "moz-extension://"];
-
-export function isAllowedOrigin(origin) {
-  return typeof origin === "string" && ALLOWED_ORIGIN_PREFIXES.some((p) => origin.startsWith(p));
-}
-
 export const MSG = Object.freeze({
+  /** ext -> host `{protocol, installId, browser, extensionVersion}`; host -> ext `{protocol, hostVersion, agents}`. */
   HELLO: "hello",
-  UNPAIRED: "unpaired",
-  AUTH: "auth",
+  /** ext -> host: please send the agents list again. host -> ext: `{agents}`. */
+  AGENTS: "agents",
   CALL: "call",
   RESULT: "result",
-  PING: "ping",
-  PONG: "pong",
-  RESCAN: "rescan",
   AGENT_RUN: "agent_run",
   AGENT_EVENT: "agent_event",
   AGENT_CANCEL: "agent_cancel",
+  /** IPC only. client -> host `{token, role, lockTabId?}`; host -> client `{installId, browser, ...}`. */
+  AUTH: "auth",
+  WELCOME: "welcome",
+  ERROR: "error",
 });
 
 export const LOCAL_AGENTS = ["claude", "codex"];

@@ -22,9 +22,8 @@ function manifestFor(target, base) {
   if (target === "firefox") {
     delete manifest.minimum_chrome_version;
     manifest.background = { scripts: [base.background.service_worker] };
-    // Firefox's default MV3 CSP adds `upgrade-insecure-requests`, which would turn the
-    // ws://127.0.0.1 bridge connection into wss:// and break it.
-    manifest.content_security_policy = { extension_pages: "script-src 'self'; object-src 'self'" };
+    // `key` pins Chrome's extension id; Firefox's id is browser_specific_settings below.
+    delete manifest.key;
     manifest.browser_specific_settings = {
       gecko: {
         id: FIREFOX_ID,

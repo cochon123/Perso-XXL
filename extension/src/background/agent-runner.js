@@ -1,7 +1,7 @@
 // Chooses the brain for one in-page chat message (own API key, or a local CLI through a bridge)
 // and streams panel events. Panel event kinds: text, tool, tool_result, done, error.
 
-import { PAIRING_WHERE, SERVE_COMMAND } from "../common/commands.js";
+import { AGENT_PROMPT, SETUP_COMMAND } from "../common/commands.js";
 import { hasDataConsent } from "../common/data-consent.js";
 import { API_PROVIDERS, LOCAL_PROVIDERS, isConfigured, isLocalProvider, resolveEndpoint } from "../common/providers.js";
 import { toolLabel } from "../common/tool-labels.js";
@@ -12,12 +12,12 @@ const asConversation = (history, text) =>
     ? `Earlier in this chat:\n${history.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n")}\n\nNew request: ${text}`
     : text;
 
-export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn = fetch, dataConsent = hasDataConsent }) {
+export function createAgentRunner({ store, history, dispatcher, helper, fetchFn = fetch, dataConsent = hasDataConsent }) {
   /** Drive a local CLI via a bridge; resolves with its final text. */
   function runLocal({ agent, prompt, tabId, signal, emit }) {
     return new Promise((resolve, reject) => {
       let lastText = "";
-      const run = bridges.startAgentRun({
+      const run = helper.startAgentRun({
         agent,
         prompt,
         tabId,
@@ -41,24 +41,30 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
     });
   }
 
-  function missingBridgeEvent(agent) {
+  const HELPER_WAIT_MS = 4000;
+
+  /** The panel error for a local brain that cannot run, explaining the one thing to do about it. */
+  function missingHelperEvent(agent) {
     const label = LOCAL_PROVIDERS[agent].label.replace(" on this computer", "");
-    if (bridges.status().length > 0) {
+    const { state, detail } = helper.status();
+    if (state === "connected") {
       return {
         kind: "error",
-        message: `The Perso XXL helper is running, but it could not find ${label} on your computer. Install ${label}, sign in to it once, then try again.`,
+        message: `The Perso XXL helper is running, but it could not find ${label} on your computer. Install ${label}, sign in to it once, then run the command below so the helper notices it.`,
+        command: SETUP_COMMAND,
       };
     }
-    if (bridges.isUnpaired()) {
+    if (state === "not-installed" || state === "forbidden") {
       return {
         kind: "error",
-        message: `A Perso XXL helper is running but it isn't paired with this browser yet. ${PAIRING_WHERE} Run it once in a terminal, then try again.`,
+        message: `${label} runs through a small helper on your computer, which is not installed yet. Tell your AI agent: "${AGENT_PROMPT}", or run this in a terminal, then try again:`,
+        command: SETUP_COMMAND,
       };
     }
     return {
       kind: "error",
-      message: `${label} runs through a small helper on your computer. First pair it with this browser: ${PAIRING_WHERE} Run it once in a terminal. Then run this command, leave it open, and try again:`,
-      command: SERVE_COMMAND,
+      message: `The Perso XXL helper did not start${detail ? ` (${detail})` : ""}. Run the command below to repair it, then try again:`,
+      command: SETUP_COMMAND,
     };
   }
 
@@ -76,9 +82,14 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
       let reply;
       if (isLocalProvider(settings.provider)) {
         const { agent } = LOCAL_PROVIDERS[settings.provider];
-        // A bridge that started a moment ago may not be connected yet.
-        if (!bridges.findAgent(agent)) await bridges.scan();
-        if (!bridges.findAgent(agent)) return emit(missingBridgeEvent(agent));
+        // The browser starts the helper when we connect: give it a moment, and look for CLIs installed since.
+        await helper.ensureConnected();
+        if (!(await helper.connectedWithin(HELPER_WAIT_MS))) return emit(missingHelperEvent(agent));
+        if (!helper.canRun(agent)) {
+          helper.refreshAgents();
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+        if (!helper.canRun(agent)) return emit(missingHelperEvent(agent));
         reply = await runLocal({ agent, prompt: asConversation(past, text), tabId: tab.id, signal, emit });
       } else {
         if (!(await dataConsent())) {

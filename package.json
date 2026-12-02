@@ -29,9 +29,6 @@
     "url": "git+https://github.com/cochon123/Perso-XXL.git"
   },
   "homepage": "https://github.com/cochon123/Perso-XXL#readme",
-  "dependencies": {
-    "ws": "^8.23.1"
-  },
   "devDependencies": {
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",

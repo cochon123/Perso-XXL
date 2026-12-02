@@ -7,18 +7,22 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { delimiter, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENT_INSTRUCTIONS } from "../shared/instructions.js";
 import { LOCAL_AGENTS, MSG } from "../shared/protocol.js";
-import { resolveCommand, runCommand } from "./executables.js";
-import { pairingFilePath } from "./pairing.js";
+import { readConfig } from "./config.js";
+import { resolveAgent, runCommand } from "./executables.js";
+import { configDir, runDir } from "./paths.js";
 
 const RUN_TIMEOUT_MS = 5 * 60_000;
 const KILL_GRACE_MS = 3_000;
-const RESCAN_DELAYS_MS = [0, 1_000, 2_500, 5_000, 10_000];
 const STDERR_TAIL_CHARS = 2_000;
 const SERVER_NAME = "perso-xxl";
 const CLI_PATH = fileURLToPath(new URL("./cli.js", import.meta.url));
+
+// The browser starts the helper with a minimal PATH: also look where `setup` found the CLIs.
+const resolveCommand = (name) => resolveAgent(name, readConfig().agents);
 
 export const detectAgents = () => LOCAL_AGENTS.filter((name) => resolveCommand(name));
 
@@ -55,15 +59,15 @@ function buildPrompt(message, tabId) {
 }
 
 /**
- * The agent's only MCP server: a child `perso-xxl mcp` bridge that talks to the browser the run came
- * from (`--pin-key`) and only to the tab the chat is on (`--lock-tab`).
+ * The agent's only MCP server: a child `perso-xxl mcp` that talks to the browser the run came
+ * from (`--browser`) and only to the tab the chat is on (`--lock-tab`).
  */
-function mcpServerFor({ keyId, tabId }) {
+function mcpServerFor({ installId, tabId }) {
   return {
     command: process.execPath,
-    args: [CLI_PATH, "mcp", "--pin-key", keyId, ...(Number.isInteger(tabId) ? ["--lock-tab", String(tabId)] : [])],
-    // Agents pass only a few variables on to MCP servers: say where the pairing secrets are.
-    env: { PERSO_XXL_PAIRING_FILE: pairingFilePath(), ...(process.env.PERSO_XXL_PORTS && { PERSO_XXL_PORTS: process.env.PERSO_XXL_PORTS }) },
+    args: [CLI_PATH, "mcp", "--browser", installId, ...(Number.isInteger(tabId) ? ["--lock-tab", String(tabId)] : [])],
+    // Agents pass only a few variables on to MCP servers: say where the token and the host sockets are.
+    env: { PERSO_XXL_CONFIG_DIR: configDir(), PERSO_XXL_RUN_DIR: runDir() },
   };
 }
 
@@ -173,13 +177,17 @@ export function attachLocalAgents(hub) {
     if (!LOCAL_AGENTS.includes(agent)) return fail(`Unknown agent "${agent}".`);
     if (typeof prompt !== "string" || !prompt.trim()) return fail("Empty prompt.");
     const resolved = resolveCommand(agent);
-    if (!resolved) return fail(`"${agent}" was not found on PATH. Install it and sign in, then try again.`);
+    if (!resolved) return fail(`"${agent}" was not found on this computer. Install it and sign in, then try again (or run "npx -y github:cochon123/Perso-XXL setup" again).`);
 
     const cwd = mkdtempSync(join(tmpdir(), "perso-xxl-agent-"));
-    const { args, parse } = INVOCATIONS[agent](mcpServerFor({ keyId: ext.keyId, tabId }), cwd);
+    const { args, parse } = INVOCATIONS[agent](mcpServerFor({ installId: ext.installId, tabId }), cwd);
+    const env = agentEnv(agent);
+    // The browser's PATH is minimal: let a `#!/usr/bin/env node` CLI find node, and the CLI its siblings.
+    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+    env[pathKey] = [dirname(resolved.command), dirname(process.execPath), env[pathKey]].filter(Boolean).join(delimiter);
     const child = spawn(resolved.command, [...resolved.args, ...args], {
       cwd,
-      env: agentEnv(agent),
+      env,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -193,7 +201,6 @@ export function attachLocalAgents(hub) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      run.rescans.forEach(clearTimeout);
       runs.delete(id);
       rmSync(cwd, { recursive: true, force: true });
       emit(ext, id, event);
@@ -225,10 +232,6 @@ export function attachLocalAgents(hub) {
       const detail = stderrTail.trim() || `exit code ${code}`;
       finish({ kind: "error", message: `${agent} stopped without an answer: ${detail}` });
     });
-
-    // The child bridge binds the next free port once the agent has launched it, which
-    // takes a moment: nudge the extension to rescan a few times until it is up.
-    run.rescans = RESCAN_DELAYS_MS.map((ms) => setTimeout(() => hub.broadcastRescan(), ms));
   }
 
   function cancel(id) {

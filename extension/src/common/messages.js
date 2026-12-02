@@ -6,8 +6,8 @@ export const RPC = Object.freeze({
   /** background → content: show or hide the panel. */
   TOGGLE_PANEL: "pxxl:toggle-panel",
   /**
-   * panel (the extension iframe) → background: the panel loaded or was shown. Rescans bridges and answers
-   * `{configured, provider, tab: {id, url} | null, bridges, unpaired}`; `tab` is the tab the iframe sits in.
+   * panel (the extension iframe) → background: the panel loaded or was shown. Reconnects to the helper if needed
+   * and answers `{configured, provider, tab: {id, url} | null, helper}`; `tab` is the tab the iframe sits in.
    */
   PANEL_OPENED: "pxxl:panel-opened",
   /**
@@ -25,16 +25,12 @@ export const RPC = Object.freeze({
    * `sender.tab.id` is its own tab.
    */
   PAGE_STATE: "pxxl:page-state",
-  /** options/panel → background: `{bridges: [{port, role, bridgeVersion, agents}], unpaired: boolean}`. */
-  BRIDGE_STATUS: "pxxl:bridge-status",
-  /** options → background: look for bridges now, then answer like BRIDGE_STATUS. */
-  BRIDGE_RESCAN: "pxxl:bridge-rescan",
+  /** options/panel → background: the helper status, `{state, detail, hostVersion, agents}`. */
+  HELPER_STATUS: "pxxl:helper-status",
+  /** options → background: try to connect to the helper now, then answer like HELPER_STATUS. */
+  HELPER_RECONNECT: "pxxl:helper-reconnect",
   /** panel → background: forget this tab's chat memory. */
   CLEAR_CHAT: "pxxl:clear-chat",
-  /** options → background: the pairing code to paste into a terminal (`{code, keyId}`), created on first use. */
-  PAIRING_GET: "pxxl:pairing-get",
-  /** options → background: replace the pairing secret and drop every bridge connection. Answers like PAIRING_GET. */
-  PAIRING_RESET: "pxxl:pairing-reset",
   /** panel → background: open the settings page. */
   OPEN_OPTIONS: "pxxl:open-options",
   /** options/panel → background: run one store write. `{type, method, args}` → `{result}` or `{error}`. */

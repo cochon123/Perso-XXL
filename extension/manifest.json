@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Perso XXL",
   "version": "0.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA9CdRguHfFLicz6OP5FEPEEG7xr4MxnZ4lrsOqSUdIxD1TEIw2fXiJiALHkYScS6idF8fPMZU+yLBDW584gkWxfU4yXMJxiW/c6j3HHS9jgag2aDotihJvechJDq1H6TgHLETzhkZi5QQcIR397U1LLXmM3noLSNwFRLA0oM9QZ31liI9X+BAPTsw4odn7MkTA6JonereaFkfhJzow0DQS7NuMD7DX1sUNuEkNi0Tm8m5PWMlcROhh0sTxQmJfLmERgHTJvOC7vHCExN0MtKaF3AVVgvtHILJc0gnvIgXnPcf0XvPqa7eLCx5qkLJU8E/9WAaq6rjwMk9SNbDBDrhSQIDAQAB",
   "description": "Change how any website looks by describing it. Saved per site, applied on every visit.",
   "minimum_chrome_version": "120",
   "icons": {
@@ -17,25 +18,54 @@
       "32": "assets/icons/icon-32.png"
     }
   },
-  "permissions": ["storage", "tabs", "alarms", "activeTab", "scripting"],
-  "host_permissions": ["<all_urls>"],
-  "background": { "service_worker": "background.js" },
+  "permissions": [
+    "storage",
+    "tabs",
+    "alarms",
+    "activeTab",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start",
       "all_frames": false
     }
   ],
-  "options_ui": { "page": "options/options.html", "open_in_tab": true },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
   "commands": {
     "toggle-panel": {
-      "suggested_key": { "default": "Alt+Shift+P" },
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
       "description": "Show or hide the Perso XXL panel"
     }
   },
   "web_accessible_resources": [
-    { "resources": ["panel/panel.html"], "matches": ["http://*/*", "https://*/*"] }
+    {
+      "resources": [
+        "panel/panel.html"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
   ]
 }

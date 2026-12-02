@@ -1,13 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { bridgeProof, extensionProof, keyIdOf, newNonce, newSecret } from "../shared/pairing.js";
-import { MSG, PROTOCOL_VERSION } from "../shared/protocol.js";
+import { HOST_NAME, MSG, PROTOCOL_VERSION } from "../shared/protocol.js";
 import { AgentAbort, runOpenAiAgent } from "../extension/src/background/agent-openai.js";
 import { createAgentRunner } from "../extension/src/background/agent-runner.js";
-import { createBridgeClient } from "../extension/src/background/bridge-client.js";
+import { createNativeClient } from "../extension/src/background/native-client.js";
 import { createDispatcher } from "../extension/src/background/dispatcher.js";
 import { createHistory } from "../extension/src/background/history.js";
 import { RPC } from "../extension/src/common/messages.js";
-import { createPairingStore } from "../extension/src/common/pairing.js";
 import { isConfigured, resolveEndpoint, testProvider } from "../extension/src/common/providers.js";
 import { createStore, createStoreClient } from "../extension/src/common/storage.js";
 import { listenForStoreWrites } from "../extension/src/background/store-writes.js";
@@ -516,13 +514,22 @@ describe("runOpenAiAgent", () => {
 
 describe("agent runner", () => {
   const sender = { id: 5, url: "https://www.youtube.com/" };
-  const setup = async (settings, bridges = { findAgent: () => null, status: () => [], isUnpaired: () => false, scan: async () => {}, startAgentRun: vi.fn() }, fetchFn, extra = {}) => {
+  const idleHelper = (state = "not-installed", extra = {}) => ({
+    status: () => ({ state, detail: "", agents: [] }),
+    ensureConnected: async () => {},
+    connectedWithin: async () => false,
+    canRun: () => false,
+    refreshAgents() {},
+    startAgentRun: vi.fn(),
+    ...extra,
+  });
+  const setup = async (settings, helper = idleHelper(), fetchFn, extra = {}) => {
     const store = newStore();
     await store.saveSettings(settings);
     const history = createHistory({ area: memoryArea() });
     const dispatcher = { run: vi.fn(async () => ({ content: [{ type: "text", text: "tool ok" }] })) };
     const events = [];
-    const runner = createAgentRunner({ store, history, dispatcher, bridges, fetchFn, ...extra });
+    const runner = createAgentRunner({ store, history, dispatcher, helper, fetchFn, ...extra });
     const send = (text) => runner.run({ tab: sender, text, signal: new AbortController().signal, emit: (e) => events.push(e) });
     return { send, events, history, dispatcher, store };
   };
@@ -533,25 +540,25 @@ describe("agent runner", () => {
     expect(events[0]).toMatchObject({ kind: "error", code: "not_configured" });
   });
 
-  it("shows the serve command when a local brain has no bridge", async () => {
+  it("tells the user to have their agent set up the helper when it is not installed", async () => {
     const { send, events } = await setup({ provider: "claude" });
     await send("hi");
-    expect(events[0].command).toBe("npx -y github:cochon123/Perso-XXL serve");
-    expect(events[0].message).toMatch(/Use from your AI agent/);
+    expect(events[0].command).toBe("npx -y github:cochon123/Perso-XXL setup");
+    expect(events[0].message).toContain("Set up Perso XXL from github.com/cochon123/Perso-XXL");
+    expect(events[0].message).not.toMatch(/serve|pair/i);
   });
 
-  it("tells the user to pair when a helper answered but is not paired", async () => {
-    const bridges = { findAgent: () => null, status: () => [], isUnpaired: () => true, scan: async () => {}, startAgentRun: vi.fn() };
-    const { send, events } = await setup({ provider: "claude" }, bridges);
+  it("says the CLI is missing when the helper runs but cannot find it", async () => {
+    const helper = idleHelper("connected", { connectedWithin: async () => true, status: () => ({ state: "connected", agents: ["codex"] }) });
+    const { send, events } = await setup({ provider: "claude" }, helper);
     await send("hi");
-    expect(events[0].message).toMatch(/isn't paired with this browser.*Use from your AI agent/s);
-    expect(events[0].command).toBeUndefined();
+    expect(events[0].message).toMatch(/could not find Claude Code/);
   });
 
-  it("runs a local CLI through a bridge", async () => {
-    const bridges = {
-      findAgent: () => ({}),
-      status: () => [{}],
+  it("runs a local CLI through the helper", async () => {
+    const helper = idleHelper("connected", {
+      connectedWithin: async () => true,
+      canRun: (agent) => agent === "codex",
       startAgentRun: vi.fn(({ onEvent }) => {
         queueMicrotask(() => {
           onEvent({ kind: "tool", name: "read_page" });
@@ -560,11 +567,11 @@ describe("agent runner", () => {
         });
         return { cancel() {} };
       }),
-    };
-    const { send, events } = await setup({ provider: "codex" }, bridges);
+    });
+    const { send, events } = await setup({ provider: "codex" }, helper);
     await send("hide shorts");
     expect(events.map((e) => e.kind)).toEqual(["tool", "text", "done"]);
-    expect(bridges.startAgentRun).toHaveBeenCalledWith(expect.objectContaining({ agent: "codex", prompt: "hide shorts", tabId: 5 }));
+    expect(helper.startAgentRun).toHaveBeenCalledWith(expect.objectContaining({ agent: "codex", prompt: "hide shorts", tabId: 5 }));
   });
 
   it("remembers the conversation per tab for follow-ups, defaulting tools to the panel's tab", async () => {
@@ -607,236 +614,171 @@ describe("agent runner", () => {
   });
 });
 
-// ---- bridge client --------------------------------------------------------------------------
+// ---- native client --------------------------------------------------------------------------
 
-class FakeSocket {
-  static instances = [];
-  readyState = 0;
-  sent = [];
-  constructor(url) {
-    this.url = url;
-    FakeSocket.instances.push(this);
-  }
-  send(data) {
-    this.sent.push(JSON.parse(data));
-  }
-  close() {
-    this.readyState = 3;
-    this.onclose?.();
-  }
-  open() {
-    this.readyState = 1;
-    this.onopen();
-  }
-  receive(message) {
-    this.lastReceived = message;
-    this.onmessage({ data: JSON.stringify(message) });
-  }
+/** A fake `runtime.connectNative` whose ports the test drives from the "host" side. */
+function fakeRuntime({ failWith } = {}) {
+  const ports = [];
+  const runtime = {
+    lastError: null,
+    connectNative: vi.fn((name) => {
+      const listeners = { message: [], disconnect: [] };
+      const port = {
+        name,
+        sent: [],
+        postMessage: (message) => port.sent.push(structuredClone(message)),
+        onMessage: { addListener: (fn) => listeners.message.push(fn) },
+        onDisconnect: { addListener: (fn) => listeners.disconnect.push(fn) },
+        receive: (message) => listeners.message.forEach((fn) => fn(message)),
+        disconnect(message) {
+          runtime.lastError = message ? { message } : null;
+          listeners.disconnect.forEach((fn) => fn());
+          runtime.lastError = null;
+        },
+      };
+      ports.push(port);
+      if (failWith) queueMicrotask(() => port.disconnect(failWith));
+      return port;
+    }),
+  };
+  return { runtime, ports };
 }
 
-describe("bridge client", () => {
-  const SECRET = newSecret();
-
-  const setup = ({ secret = SECRET } = {}) => {
-    FakeSocket.instances = [];
-    const dispatcher = { run: vi.fn(async () => ({ content: [{ type: "text", text: "ok" }] })) };
-    const onChange = vi.fn();
-    const pairing = { get: async () => ({ secret, keyId: await keyIdOf(secret) }) };
-    const client = createBridgeClient({ dispatcher, pairing, extensionVersion: "1.2.3", browserName: "chrome", WebSocketImpl: FakeSocket, ports: [47820, 47821], onChange });
-    return { client, dispatcher, onChange };
-  };
-
-  /** Opens `socket`, waits for the extension's hello and answers it like a bridge holding `secret`. */
-  async function bridgeHello(socket, { secret = SECRET, proof, ...hello } = {}) {
-    socket.open();
-    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
-    const [{ nonce }] = socket.sent;
-    socket.receive({
-      type: MSG.HELLO,
-      protocol: PROTOCOL_VERSION,
-      role: "serve",
-      bridgeVersion: "1",
-      agents: [],
-      ...hello,
-      proof: proof ?? (await bridgeProof(secret, nonce)),
-      nonce: newNonce(),
-    });
-    return nonce;
-  }
-
-  /** A fully paired and authenticated connection on the first port. */
-  async function pairedConnection(hello = {}) {
-    const { client, dispatcher, onChange } = setup();
-    client.scan();
-    const [socket] = FakeSocket.instances;
-    await bridgeHello(socket, hello);
-    await vi.waitFor(() => expect(client.status()).toHaveLength(1));
-    return { client, dispatcher, onChange, socket };
-  }
-
-  it("greets with its key id, verifies the bridge, answers calls and tracks agents", async () => {
-    const { client, dispatcher } = setup();
-    const scanned = client.scan();
-    const [a, b] = FakeSocket.instances;
-    expect(a.url).toBe("ws://127.0.0.1:47820");
-    const nonce = await bridgeHello(a, { bridgeVersion: "9", agents: ["claude"] });
-    expect(a.sent[0]).toEqual({
-      type: MSG.HELLO,
-      protocol: PROTOCOL_VERSION,
+describe("native client", () => {
+  const setup = (options = {}) => {
+    const { runtime, ports } = fakeRuntime(options);
+    const area = memoryArea();
+    const dispatcher = { run: vi.fn(async (tool) => ({ content: [{ type: "text", text: `ran ${tool}` }] })) };
+    const timers = [];
+    const client = createNativeClient({
+      dispatcher,
       extensionVersion: "1.2.3",
-      browser: "chrome",
-      keyId: await keyIdOf(SECRET),
-      nonce,
+      browserName: "chrome",
+      area,
+      runtime,
+      setTimer: (fn, ms) => (timers.push({ fn, ms }), timers.length),
+      clearTimer: () => {},
     });
-    expect(nonce).toMatch(/^[0-9a-f]{32,}$/);
-    b.close(); // nothing listening on that port
-    await scanned;
-    await vi.waitFor(() => expect(a.sent).toHaveLength(2));
-    expect(a.sent[1]).toEqual({ type: MSG.AUTH, proof: await extensionProof(SECRET, a.lastReceived.nonce) });
-    expect(client.status()).toEqual([{ port: 47820, role: "serve", protocol: PROTOCOL_VERSION, bridgeVersion: "9", agents: ["claude"] }]);
-    expect(client.findAgent("claude")).not.toBeNull();
-    expect(client.findAgent("codex")).toBeNull();
+    return { client, runtime, ports, area, dispatcher, timers };
+  };
+  const connected = async (agents = ["claude"], options) => {
+    const t = setup(options);
+    await t.client.connect();
+    t.ports[0].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: "9", agents });
+    return t;
+  };
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-    a.receive({ type: MSG.CALL, id: "7", tool: "list_tabs", args: {} });
-    await vi.waitFor(() => expect(a.sent.at(-1)).toEqual({ type: MSG.RESULT, id: "7", result: { content: [{ type: "text", text: "ok" }] } }));
-    expect(dispatcher.run).toHaveBeenCalledWith("list_tabs", {});
-
-    a.receive({ type: MSG.PING });
-    expect(a.sent.at(-1)).toEqual({ type: MSG.PONG });
+  it("connects to the named host and says hello with a stable random install id", async () => {
+    const { client, runtime, ports, area } = setup();
+    await client.connect();
+    expect(runtime.connectNative).toHaveBeenCalledWith(HOST_NAME);
+    expect(ports[0].sent[0]).toMatchObject({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, browser: "chrome", extensionVersion: "1.2.3" });
+    expect(ports[0].sent[0].installId).toMatch(/^[0-9a-f]{16}$/);
+    expect(area.data.installId).toBe(ports[0].sent[0].installId);
+    expect(client.status().state).toBe("connecting");
+    ports[0].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: "9", agents: ["codex"] });
+    expect(client.status()).toMatchObject({ state: "connected", hostVersion: "9", agents: ["codex"] });
   });
 
-  it("refuses calls and everything else from a bridge that did not prove itself", async () => {
-    const { client, dispatcher } = setup();
-    client.scan();
-    const [a] = FakeSocket.instances;
-    await bridgeHello(a, { secret: newSecret() }); // a stranger without our secret
-    await vi.waitFor(() => expect(a.readyState).toBe(3)); // we hung up
-    a.receive({ type: MSG.CALL, id: "1", tool: "screenshot", args: {} });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(dispatcher.run).not.toHaveBeenCalled();
-    expect(a.sent.some((m) => m.type === MSG.AUTH || m.type === MSG.RESULT)).toBe(false);
-    expect(client.status()).toEqual([]);
-    expect(client.isUnpaired()).toBe(false);
+  it("keeps the same install id across reconnects and restarts", async () => {
+    const first = setup();
+    await first.client.connect();
+    const second = createNativeClient({ dispatcher: {}, extensionVersion: "1", browserName: "chrome", area: first.area, runtime: first.runtime });
+    await second.connect();
+    expect(first.ports[1].sent[0].installId).toBe(first.ports[0].sent[0].installId);
   });
 
-  it("ignores calls sent before the bridge's hello", async () => {
-    const { client, dispatcher } = setup();
-    client.scan();
-    const [a] = FakeSocket.instances;
-    a.open();
-    await vi.waitFor(() => expect(a.sent).toHaveLength(1));
-    a.receive({ type: MSG.CALL, id: "1", tool: "list_tabs", args: {} });
-    a.receive({ type: MSG.RESCAN });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(dispatcher.run).not.toHaveBeenCalled();
-    expect(FakeSocket.instances).toHaveLength(2); // no rescan happened
+  it("runs calls through the dispatcher, with the tab lock the helper announces", async () => {
+    const { ports, dispatcher } = await connected();
+    ports[0].receive({ type: MSG.CALL, id: "1", tool: "list_tabs", args: {} });
+    ports[0].receive({ type: MSG.CALL, id: "2", tool: "read_page", args: { a: 1 }, lockTabId: 12 });
+    await tick();
+    expect(dispatcher.run).toHaveBeenNthCalledWith(1, "list_tabs", {});
+    expect(dispatcher.run).toHaveBeenNthCalledWith(2, "read_page", { a: 1 }, { lock: { tabId: 12 } });
+    expect(ports[0].sent.filter((m) => m.type === MSG.RESULT).map((m) => m.id)).toEqual(["1", "2"]);
   });
 
-  it("rejects a hello with a malformed nonce or no proof", async () => {
-    const { client } = setup();
-    client.scan();
-    const [a] = FakeSocket.instances;
-    a.open();
-    await vi.waitFor(() => expect(a.sent).toHaveLength(1));
-    a.receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, role: "serve", agents: [], nonce: "short" });
-    await vi.waitFor(() => expect(a.readyState).toBe(3));
+  it("reports a missing host (Chrome and Firefox wording) and retries with growing delays", async () => {
+    const chrome = setup({ failWith: "Specified native messaging host not found." });
+    await chrome.client.connect();
+    await tick();
+    expect(chrome.client.status().state).toBe("not-installed");
+    const firefox = setup({ failWith: "No such native application io.github.cochon123.perso_xxl" });
+    await firefox.client.connect();
+    await tick();
+    expect(firefox.client.status().state).toBe("not-installed");
+
+    expect(chrome.timers.map((t) => t.ms)).toEqual([1000]);
+    chrome.timers[0].fn();
+    await tick();
+    await tick();
+    expect(chrome.runtime.connectNative).toHaveBeenCalledTimes(2);
+    expect(chrome.timers.map((t) => t.ms)).toEqual([1000, 2000]);
   });
 
-  it("reports an unpaired helper and closes", async () => {
-    const { client, onChange } = setup();
-    expect(client.isUnpaired()).toBe(false);
-    client.scan();
-    const [a] = FakeSocket.instances;
-    a.open();
-    await vi.waitFor(() => expect(a.sent).toHaveLength(1));
-    a.receive({ type: MSG.UNPAIRED });
-    expect(a.readyState).toBe(3);
-    expect(client.status()).toEqual([]);
-    expect(client.isUnpaired()).toBe(true);
-    expect(onChange).toHaveBeenCalled();
+  it("distinguishes a forbidden host and other errors", async () => {
+    const forbidden = setup({ failWith: "Access to the specified native messaging host is forbidden." });
+    await forbidden.client.connect();
+    await tick();
+    expect(forbidden.client.status().state).toBe("forbidden");
+    const other = setup({ failWith: "Native host has exited." });
+    await other.client.connect();
+    await tick();
+    expect(other.client.status()).toMatchObject({ state: "error", detail: "Native host has exited." });
   });
 
-  it("stops reporting unpaired once a bridge connects", async () => {
-    const { client } = setup();
-    client.scan();
-    const [a] = FakeSocket.instances;
-    a.open();
-    await vi.waitFor(() => expect(a.sent).toHaveLength(1));
-    a.receive({ type: MSG.UNPAIRED });
-    client.scan();
-    const [, , again] = FakeSocket.instances;
-    await bridgeHello(again);
-    await vi.waitFor(() => expect(client.status()).toHaveLength(1));
-    expect(client.isUnpaired()).toBe(false);
-  });
-
-  it("passes a tab lock announced by the bridge to every call, and never offers a locked bridge for agent runs", async () => {
-    const { client, dispatcher, socket } = await pairedConnection({ lockTabId: 12, agents: ["claude"] });
-    socket.receive({ type: MSG.CALL, id: "1", tool: "read_page", args: {} });
-    await vi.waitFor(() => expect(dispatcher.run).toHaveBeenCalledWith("read_page", {}, { lock: { tabId: 12 } }));
-    expect(client.findAgent("claude")).toBeNull();
-  });
-
-  it("drops every connection when the pairing is reset", async () => {
-    const { client, socket } = await pairedConnection();
-    client.reconnectAll();
-    expect(socket.readyState).toBe(3);
-    expect(client.status()).toEqual([]);
-  });
-
-  it("does not open a second connection to a port it already has, and forgets closed ones", async () => {
-    const { client, onChange, socket: a } = await pairedConnection();
-    client.scan();
-    expect(FakeSocket.instances).toHaveLength(2);
-    onChange.mockClear();
-    a.close();
-    expect(client.status()).toEqual([]);
-    expect(onChange).toHaveBeenCalledTimes(1);
-    client.scan();
-    expect(FakeSocket.instances).toHaveLength(3);
-  });
-
-  it("relays agent runs and fails them when the bridge drops", async () => {
-    const { client, socket: a } = await pairedConnection({ agents: ["claude"] });
+  it("goes back to connecting when a connected helper stops, and fails its agent runs", async () => {
+    const { client, ports } = await connected(["claude"]);
     const events = [];
     client.startAgentRun({ agent: "claude", prompt: "p", tabId: 3, onEvent: (e) => events.push(e) });
-    const request = a.sent.at(-1);
+    ports[0].disconnect();
+    expect(client.status().state).toBe("connecting");
+    expect(events).toEqual([{ kind: "error", message: "The Perso XXL helper on your computer stopped." }]);
+  });
+
+  it("shows an error the helper reports (protocol mismatch)", async () => {
+    const { client, ports } = setup();
+    await client.connect();
+    ports[0].receive({ type: MSG.ERROR, message: "protocol 2 vs 3" });
+    expect(client.status()).toMatchObject({ state: "error", detail: "protocol 2 vs 3" });
+  });
+
+  it("only offers agents the helper found, relays runs and events, and cancels", async () => {
+    const { client, ports } = await connected(["claude"]);
+    expect(client.canRun("claude")).toBe(true);
+    expect(client.canRun("codex")).toBe(false);
+    expect(() => client.startAgentRun({ agent: "codex", prompt: "p", tabId: 1, onEvent() {} })).toThrow(/cannot run codex/);
+
+    const events = [];
+    const run = client.startAgentRun({ agent: "claude", prompt: "p", tabId: 3, onEvent: (e) => events.push(e) });
+    const request = ports[0].sent.at(-1);
     expect(request).toMatchObject({ type: MSG.AGENT_RUN, agent: "claude", prompt: "p", tabId: 3 });
-    a.receive({ type: MSG.AGENT_EVENT, id: request.id, event: { kind: "text", text: "hi" } });
-    a.close();
-    expect(events.map((e) => e.kind)).toEqual(["text", "error"]);
-  });
-
-  it("sends agent_cancel", async () => {
-    const { client, socket: a } = await pairedConnection({ agents: ["codex"] });
-    const run = client.startAgentRun({ agent: "codex", prompt: "p", tabId: 1, onEvent() {} });
+    ports[0].receive({ type: MSG.AGENT_EVENT, id: request.id, event: { kind: "text", text: "hi" } });
+    ports[0].receive({ type: MSG.AGENT_EVENT, id: "other", event: { kind: "text", text: "not mine" } });
     run.cancel();
-    expect(a.sent.at(-1)).toMatchObject({ type: MSG.AGENT_CANCEL });
-  });
-});
-
-describe("pairing store", () => {
-  const memory = () => {
-    const data = {};
-    return { get: async (key) => ({ [key]: data[key] }), set: async (items) => void Object.assign(data, items), data };
-  };
-
-  it("creates one secret on first use, shared by concurrent callers, with its key id", async () => {
-    const area = memory();
-    const store = createPairingStore({ area });
-    const [a, b] = await Promise.all([store.get(), store.get()]);
-    expect(a).toEqual(b);
-    expect(a.secret).toMatch(/^[0-9a-f]{64}$/);
-    expect(a.keyId).toBe(await keyIdOf(a.secret));
-    expect(area.data.pairing).toEqual(a);
-    expect(await createPairingStore({ area }).get()).toEqual(a);
+    expect(ports[0].sent.at(-1)).toMatchObject({ type: MSG.AGENT_CANCEL, id: request.id });
+    expect(events).toEqual([{ kind: "text", text: "hi" }]);
   });
 
-  it("rotates the secret", async () => {
-    const store = createPairingStore({ area: memory() });
-    const before = await store.get();
-    const after = await store.rotate();
-    expect(after.secret).not.toBe(before.secret);
-    expect(await store.get()).toEqual(after);
+  it("ensureConnected reconnects at once when there is no port, and does nothing when there is one", async () => {
+    const t = setup({ failWith: "Specified native messaging host not found." });
+    await t.client.connect();
+    await tick();
+    await t.client.ensureConnected();
+    expect(t.runtime.connectNative).toHaveBeenCalledTimes(2);
+    const ok = await connected();
+    await ok.client.ensureConnected();
+    expect(ok.runtime.connectNative).toHaveBeenCalledTimes(1);
+  });
+
+  it("connectedWithin resolves true when the hello arrives and false on timeout", async () => {
+    const { client, ports } = setup();
+    await client.connect();
+    const waiting = client.connectedWithin(1000);
+    ports[0].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: "1", agents: [] });
+    expect(await waiting).toBe(true);
+    const idle = createNativeClient({ dispatcher: {}, extensionVersion: "1", browserName: "chrome", area: memoryArea(), runtime: fakeRuntime().runtime });
+    expect(await idle.connectedWithin(5)).toBe(false);
   });
 });
