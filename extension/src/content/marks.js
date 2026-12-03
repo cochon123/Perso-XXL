@@ -5,7 +5,9 @@
 import { placeOver } from "./overlay.js";
 
 const WATCH_MS = 400; // layout can move an element without any scroll or resize
-const BADGE = { width: 20, gap: 24 };
+// The badge sits centred on the outline's top-left corner: clearly tied to that outline, and it covers only
+// the corner rather than the first letters of the element or of the row above it.
+const BADGE = { width: 20, half: 10, margin: 2 };
 
 export function createMarks({ window, overlay, onGone = () => {} }) {
   /** id -> {el, outline, badge} */
@@ -22,8 +24,9 @@ export function createMarks({ window, overlay, onGone = () => {} }) {
     outline.style.display = badge.style.display = shown ? "block" : "none";
     if (!shown) return;
     placeOver(outline, rect);
-    badge.style.left = `${Math.min(Math.max(0, rect.left - 2), view.width - BADGE.width - 8)}px`;
-    badge.style.top = `${rect.top >= BADGE.gap ? rect.top - BADGE.gap + 2 : Math.max(0, rect.top) + 4}px`;
+    const clamp = (value, max) => Math.min(Math.max(BADGE.margin, value), max);
+    badge.style.left = `${clamp(rect.left - BADGE.half, view.width - BADGE.width - 8)}px`;
+    badge.style.top = `${clamp(rect.top - BADGE.half, view.height - BADGE.width - BADGE.margin)}px`;
   }
 
   function placeAll() {

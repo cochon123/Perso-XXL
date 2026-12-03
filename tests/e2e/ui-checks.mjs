@@ -75,9 +75,10 @@ export async function runUiChecks(env) {
   const visible = (selector) => json(panel, `(() => { const e = document.querySelector(${JSON.stringify(selector)}); return !!e && !e.hidden && e.getClientRects().length > 0; })()`);
   const decode = async (name) => decodePng(await env.screenshot(name));
 
-  /** Pink (a mark's outline) along the left edge of `r`, a few pixels either side; or null. */
-  const outlineAt = (png, r) => findPink(png, r.x - 6, r.cy, 1, 0, 14);
-  /** Pink where the numbered badge sits: just above the element's top-left corner. */
+  /** Pink (a mark's outline) along the left edge of `r`, a few pixels either side; or null.
+   *  Probed low on the edge: on short elements the badge on the top-left corner covers the middle. */
+  const outlineAt = (png, r) => findPink(png, r.x - 6, Math.round(r.y + r.h * 0.8), 1, 0, 14);
+  /** Pink where the numbered badge sits: centred on the element's top-left corner. */
   const badgeAt = (png, r) => findPink(png, Math.max(1, r.x + 8), r.y - 2, 0, -1, 26);
 
   // First card of the last row: on the left, out of the way of the panel in the bottom-right corner.
