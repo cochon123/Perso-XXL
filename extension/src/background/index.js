@@ -23,7 +23,7 @@ const CONNECT_WAIT_MS = 1500;
 const manifest = chrome.runtime.getManifest();
 // Browser-registered user scripts follow storage: every write to modifications waits for `scripts.sync()`.
 let scripts;
-const store = createStore({ afterWrite: () => scripts.sync() });
+const store = createStore({ beforeWrite: () => scripts.markDirty(), afterWrite: () => scripts.sync() });
 scripts = createSiteScripts({ browser: globalThis.browser ?? chrome, store });
 const dispatcher = createDispatcher({ browser: chrome, store, scripts });
 const messenger = createTabMessenger(chrome);

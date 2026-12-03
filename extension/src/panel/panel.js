@@ -597,7 +597,7 @@ function createPanel({ store }) {
     const show = (state) => {
       ui.scriptNotice.hidden = !state?.pending;
       ui.scriptNotice.textContent = state?.pending
-        ? "Perso XXL couldn’t update a JavaScript change in the browser yet, so a script you turned off or deleted may still run. It will retry; reload the page after."
+        ? "Your change is saved, but the browser has not applied it yet, so a script you turned off or deleted may still run on the next load. Perso XXL will retry; reload the page after."
         : "";
     };
     try {

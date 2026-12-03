@@ -31,6 +31,7 @@ export function createStore({
   area = globalThis.chrome?.storage?.local,
   onChanged = globalThis.chrome?.storage?.onChanged,
   now = Date.now,
+  beforeWrite,
   afterWrite,
 } = {}) {
   // Read-modify-write cycles on the modifications object must not interleave.
@@ -54,6 +55,8 @@ export function createStore({
   // never fail, or be retried into a duplicate, because of a script problem. `afterWrite` reports its own failures.
   const writeAll = async (all) => {
     const touchesScripts = scriptSignature(all) !== signatures.get(all);
+    // The background records that registrations are out of date before the data changes, so a crash cannot lose it.
+    if (touchesScripts) await beforeWrite?.();
     await area.set({ [MODIFICATIONS]: all });
     if (touchesScripts) await afterWrite?.();
   };

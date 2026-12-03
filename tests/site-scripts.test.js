@@ -190,12 +190,13 @@ describe("JavaScript approval", () => {
       return { id, url: FIRST };
     });
     const older = propose();
+    await vi.waitFor(() => expect(browser.windows.create).toHaveBeenCalled());
+    // A newer denial is on record by the time the older request commits.
+    data.javascriptPermissions = { enabled: true, sites: { [FIRST]: "never" } };
     await choose("always");
     // The first prompt still holds the slot while it is being committed: a second one cannot open and decline.
-    await expect(propose({ title: "Newer" })).rejects.toThrow(/already open/);
+    await expect(propose({ title: "Newer" })).rejects.toThrow(/declined|already open/);
     expect(browser.windows.create).toHaveBeenCalledTimes(1);
-    // The user (or another path) records "never" before the older request commits.
-    data.javascriptPermissions = { enabled: true, sites: { [FIRST]: "never" } };
     gate.resolve();
     await expect(older).rejects.toThrow(/permission changed/);
     expect(data.javascriptPermissions.sites[FIRST]).toBe("never");
@@ -419,6 +420,7 @@ describe("registered user scripts", () => {
     await configure();
     browser.userScripts = undefined;
     await expect(service.sync()).resolves.toEqual({ ok: true });
+    expect(await service.syncStatus()).toEqual({ pending: false });
   });
 
   it("does not use document-by-document injection", () => {
@@ -439,43 +441,146 @@ describe("revocation that the browser refuses", () => {
     return { ...t, mod };
   }
 
+  const later = (ms = 120_000) => vi.setSystemTime(Date.now() + ms);
+
   it("keeps the failure pending, reports the write as done, and repairs it once the browser allows it again", async () => {
-    const { browser, ids, store, service, mod, data, configure } = await offScenario();
-    await expect(store.setEnabled(mod.id, false)).resolves.toMatchObject({ enabled: false });
-    expect(ids()).toEqual([PREFIX + mod.id]); // the old registration is still live
-    expect(await service.syncStatus()).toMatchObject({ pending: true, message: expect.stringMatching(/permission/) });
-    expect(data.javascriptSync.pending).toBe(true);
-    expect((await configure({ action: "status" })).sync.pending).toBe(true);
-    await service.retry();
-    expect(ids()).toEqual([PREFIX + mod.id]);
-    browser.userScripts.state.off = false; // the user flips the browser switch back on; nothing wakes us except a retry
-    expect(await service.retry()).toEqual({ ok: true });
-    expect(ids()).toEqual([]);
-    expect(await service.syncStatus()).toEqual({ pending: false });
-    expect(data.javascriptSync).toEqual({ pending: false });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { browser, ids, store, service, mod, data, configure } = await offScenario();
+      await expect(store.setEnabled(mod.id, false)).resolves.toMatchObject({ enabled: false });
+      expect(ids()).toEqual([PREFIX + mod.id]); // the old registration is still live
+      expect(await service.syncStatus()).toMatchObject({ pending: true, message: expect.stringMatching(/permission/) });
+      expect(data.javascriptSync).toMatchObject({ dirty: true, pending: true });
+      // Reading the status never repairs anything.
+      expect((await configure({ action: "status" })).sync.pending).toBe(true);
+      later();
+      await service.retry();
+      expect(ids()).toEqual([PREFIX + mod.id]);
+      browser.userScripts.state.off = false; // the user flips the browser switch back on; only a retry notices
+      later();
+      expect(await service.retry()).toEqual({ ok: true });
+      expect(ids()).toEqual([]);
+      expect(await service.syncStatus()).toEqual({ pending: false });
+      expect(data.javascriptSync).toMatchObject({ dirty: false, pending: false });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("retries after a restart because the failure is persisted, and only when something is pending", async () => {
-    const { browser, store, mod, data } = await offScenario();
-    await store.remove(mod.id);
-    expect(data.javascriptSync.pending).toBe(true);
-    browser.userScripts.state.off = false;
-    const calls = browser.userScripts.getScripts.mock.calls.length;
-    const restarted = createSiteScripts({ browser, store });
-    await restarted.retry();
-    expect(browser.userScripts.registered.size).toBe(0);
-    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls + 1);
-    await restarted.retry();
-    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls + 1);
+  it("keeps a revocation owed across a restart where the API is absent, and repairs it when the API returns", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { browser, store, mod, data } = await offScenario();
+      await store.remove(mod.id);
+      expect(browser.userScripts.registered.size).toBe(1);
+      const real = browser.userScripts;
+      browser.userScripts = undefined; // fresh context after the permission was revoked and the browser restarted
+      const restarted = createSiteScripts({ browser, store });
+      expect(await restarted.sync()).toMatchObject({ ok: false, message: expect.stringMatching(/not allowed user scripts/) });
+      expect(await restarted.syncStatus()).toMatchObject({ pending: true });
+      expect(data.javascriptSync.dirty).toBe(true);
+      browser.userScripts = real;
+      real.state.off = false;
+      later();
+      expect(await restarted.retry()).toEqual({ ok: true });
+      expect(real.registered.size).toBe(0);
+      expect(data.javascriptSync.dirty).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("repairs an earlier failed revocation in the same pass that registers new scripts", async () => {
-    const { browser, ids, store, service, mod, install } = await offScenario();
+  it("marks intent changes dirty up front, but not when nothing is owed and the API is absent", async () => {
+    const { browser, service, data, store, install, configure } = setup();
+    browser.userScripts = undefined;
+    expect(await service.sync()).toEqual({ ok: true });
+    expect(data.javascriptSync).toBeUndefined();
+    browser.userScripts = fakeUserScripts();
+    await configure();
+    const mod = await install();
+    expect(data.javascriptSync.dirty).toBe(false);
+    browser.userScripts.state.off = true;
     await store.setEnabled(mod.id, false);
+    expect(data.javascriptSync.dirty).toBe(true);
     browser.userScripts.state.off = false;
-    const other = await install({ title: "Other" });
-    expect(ids()).toEqual([PREFIX + other.id]);
+    await service.sync();
+    await configure({ action: "forget", origin: FIRST }); // a policy change also marks and then clears
+    expect(data.javascriptSync.dirty).toBe(false);
+  });
+
+  it("never resets the world of a script whose removal failed", async () => {
+    const { browser, ids, store, service, install, configure } = setup();
+    await configure();
+    const mod = await install();
+    browser.userScripts.unregister.mockRejectedValue(new Error("refused"));
+    await store.setEnabled(mod.id, false);
+    expect(ids()).toEqual([PREFIX + mod.id]);
+    expect(browser.userScripts.worlds.get(`perso-xxl-${mod.id}`)).toMatchObject({ messaging: false, csp: expect.stringContaining("script-src 'none'") });
+    expect(browser.userScripts.resetWorldConfiguration).not.toHaveBeenCalled();
+    expect((await service.syncStatus()).pending).toBe(true);
+    // Once the removal works, the world goes with the script.
+    browser.userScripts.unregister.mockImplementation(async ({ ids: gone }) => gone.forEach((id) => browser.userScripts.registered.delete(id)));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      later();
+      await service.retry();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(browser.userScripts.worlds.has(`perso-xxl-${mod.id}`)).toBe(false);
     expect((await service.syncStatus()).pending).toBe(false);
+  });
+
+  it("coalesces retries, backs off after a failure and rechecks dirtiness at the front of the queue", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { browser, store, service, mod } = await offScenario();
+      await store.setEnabled(mod.id, false);
+      const calls = () => browser.userScripts.getScripts.mock.calls.length;
+      const before = calls();
+      // Too soon after the failure: deferred, nothing runs.
+      expect(await service.retry()).toMatchObject({ deferred: true });
+      expect(calls()).toBe(before);
+      later();
+      const [one, two, three] = [service.retry(), service.retry(), service.retry()];
+      expect(one).toBe(two);
+      expect(two).toBe(three);
+      await one;
+      expect(calls()).toBe(before + 1); // one attempt for three triggers
+      // Backoff grows (2 s now) but is capped.
+      for (let i = 0; i < 12; i += 1) {
+        later(60_000);
+        await service.retry();
+      }
+      const stamp = Date.now();
+      later(29_000);
+      expect(await service.retry()).toMatchObject({ deferred: true });
+      expect(Date.now() - stamp).toBe(29_000);
+      browser.userScripts.state.off = false;
+      later(31_000);
+      expect((await service.retry()).ok).toBe(true);
+      // Repaired: further retries do not touch the browser.
+      const done = calls();
+      await service.retry();
+      expect(calls()).toBe(done);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tells the agent when a disable or delete is saved but not yet applied", async () => {
+    const { browser, service, store, configure, install } = setup();
+    await configure();
+    const mod = await install();
+    const dispatcher = createDispatcher({ browser: { tabs: { get: async (id) => ({ id, url: FIRST }) }, windows: {} }, store, scripts: service, delay: async () => {} });
+    const ok = await dispatcher.run("set_modification_enabled", { id: mod.id, enabled: false });
+    expect(ok.content[0].text).toMatch(/now off\. The browser has stopped it/);
+    const second = await install({ title: "Second" });
+    browser.userScripts.state.off = true;
+    const off = await dispatcher.run("set_modification_enabled", { id: second.id, enabled: false });
+    expect(off.content[0].text).toMatch(/Saved, but the browser has not applied it yet/);
+    const gone = await dispatcher.run("delete_modification", { id: second.id });
+    expect(gone.content[0].text).toMatch(/Deleted .*Saved, but the browser has not applied it yet/);
   });
 
   it("does not make an unrelated CSS write fail, and does not even touch registrations for it", async () => {

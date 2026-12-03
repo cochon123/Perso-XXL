@@ -53,6 +53,7 @@ export const FEATURES = Object.freeze({
   CANCEL: "cancel",
 });
 export const BRIDGE_FEATURES = Object.freeze([FEATURES.IMAGES, FEATURES.CANCEL]);
+export const UPDATE_AGENT_HELP = "This Perso XXL server (started by your AI agent) is out of date and cannot cancel JavaScript requests. Run \"npx -y github:cochon123/Perso-XXL setup\" again, then restart the agent session.";
 export const UPDATE_HELPER_HELP = "The Perso XXL helper on this computer is out of date and cannot cancel JavaScript requests. Update it: run \"npx -y github:cochon123/Perso-XXL setup\" again, then restart the browser.";
 
 export const LOCAL_AGENTS = ["claude", "codex"];

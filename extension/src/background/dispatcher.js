@@ -61,6 +61,16 @@ export function createDispatcher({ browser, store, scripts, delay = (ms) => new 
     return hostMatches(mod.scope.host, url.hostname) && (!mod.scope.origin || mod.scope.origin === url.origin) ? mod : null;
   }
 
+  /**
+   * For a JavaScript change, "saved" and "applied in the browser" can differ: say which one this is. While the
+   * browser has not removed the script yet it may still start on the next load.
+   */
+  async function withApplied(text) {
+    const status = await scripts?.syncStatus?.();
+    if (!status?.pending) return `${text} The browser has stopped it from starting on the next load.`;
+    return `${text} Saved, but the browser has not applied it yet, so the script may still run on the next load. Perso XXL will retry; reload the page after.`;
+  }
+
   const handlers = {
     async list_tabs(_args, lock) {
       const active = await activeTab();
@@ -158,14 +168,15 @@ export function createDispatcher({ browser, store, scripts, delay = (ms) => new 
       if (enabled && existing.javascript) return errorResult("Turn on JavaScript changes from the Perso XXL panel or settings.");
       const mod = await store.setEnabled(id, enabled);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
-      return textResult(`"${mod.title}" is now ${mod.enabled ? "on" : "off"}.`);
+      const state = `"${mod.title}" is now ${mod.enabled ? "on" : "off"}.`;
+      return textResult(mod.javascript ? await withApplied(state) : state);
     },
 
     async delete_modification({ id }, lock) {
       if (!(await visibleModification(id, lock))) return errorResult(`No saved modification has id "${id}".`);
       const mod = await store.remove(id);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
-      return textResult(`Deleted "${mod.title}".`);
+      return textResult(mod.javascript ? await withApplied(`Deleted "${mod.title}".`) : `Deleted "${mod.title}".`);
     },
   };
 

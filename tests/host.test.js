@@ -421,6 +421,23 @@ describe("browser router (the MCP server's side)", () => {
     await expect(router.call("list_tabs", {})).resolves.toEqual(ok("x"));
   });
 
+  it("refuses save_javascript from an MCP server that does not advertise cancellation", async () => {
+    const user = newUser();
+    const { received } = await startHost(user, { onCall: () => ok("x") });
+    const [endpoint] = listEndpoints(user.ctx);
+    const messages = [];
+    const { socket } = await connectToHost(endpoint, { token: user.token, features: [], onMessage: (m) => messages.push(m) });
+    cleanups.push(() => socket.destroy());
+    socket.write(`${JSON.stringify({ type: MSG.CALL, id: "old", tool: "save_javascript", args: {} })}\n`);
+    socket.write(`${JSON.stringify({ type: MSG.CALL, id: "fine", tool: "list_tabs", args: {} })}\n`);
+    await until(() => messages.length >= 2);
+    const old = messages.find((m) => m.id === "old");
+    expect(old.result.isError).toBe(true);
+    expect(old.result.content[0].text).toMatch(/out of date.*setup.*restart the agent/s);
+    expect(received.filter((m) => m.type === MSG.CALL).map((m) => m.tool)).toEqual(["list_tabs"]);
+    expect(messages.find((m) => m.id === "fine").result).toEqual(ok("x"));
+  });
+
   it("does not forward cancellation of other tools, and rejects an already aborted call", async () => {
     const user = newUser();
     const { received } = await startHost(user, { onCall: () => undefined });

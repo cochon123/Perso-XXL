@@ -8,6 +8,7 @@ const SETTINGS_KEY = "javascriptPermissions";
 const APPROVAL_MS = 50_000;
 const MAX_SCRIPT_CHARS = 20_000;
 const WORLD_PREFIX = "perso-xxl-";
+const TAB_LOOKUP_MS = 3000;
 const SYNC_KEY = "javascriptSync";
 const WORLD_CSP = "default-src 'none'; connect-src 'none'; script-src 'none'";
 const REGISTRATION_PREFIX = "pxxl-script-";
@@ -118,29 +119,45 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
     return current;
   }
 
-  /** Queued settings change; registrations are brought in line before it reports success. */
+  /** Queued settings change; the registrations are brought in line before it reports success. */
   const updateSettings = (update) =>
     exclusive(async () => {
+      await markDirty();
       const current = await writeSettings(update);
       await sync();
       return current;
     });
 
-  // Whether the browser's registrations may still differ from storage (a removal or update that failed). Kept in
-  // storage so a restarted background keeps retrying, and shown to the user until it is repaired.
-  let failure;
-  async function loadFailure() {
-    if (failure === undefined) {
+  // "Dirty" means the browser's registrations may differ from storage: registration intent changed (save, enable,
+  // disable, delete, global toggle, site policy) and no reconcile against the real registrations has succeeded since.
+  // It is persisted before the change is made, so a restarted background, or one that cannot reach the API at all,
+  // still knows revocations are owed. Only a successful reconcile clears it.
+  let state; // { dirty, message }
+  let generation = 0;
+  async function load() {
+    if (state === undefined) {
       const stored = (await area.get(SYNC_KEY))[SYNC_KEY];
-      failure = stored?.pending ? stored : null;
+      state = { dirty: Boolean(stored?.dirty ?? stored?.pending), message: stored?.message ?? "" };
     }
-    return failure;
+    return state;
   }
-  async function setFailure(next) {
-    if (JSON.stringify(await loadFailure()) === JSON.stringify(next)) return;
-    failure = next;
-    await area.set({ [SYNC_KEY]: next ?? { pending: false } });
+  async function saveState(next) {
+    state = next;
+    await area.set({ [SYNC_KEY]: { dirty: next.dirty, pending: next.dirty, message: next.message } });
   }
+  async function markDirty() {
+    generation += 1;
+    const current = await load();
+    if (!current.dirty) await saveState({ dirty: true, message: current.message });
+  }
+
+  // Retries are coalesced into one, and back off exponentially (capped) while the browser keeps refusing.
+  const RETRY_BASE_MS = 1000;
+  const RETRY_CAP_MS = 30_000;
+  let failures = 0;
+  let notBefore = 0;
+  let retryTimer = null;
+  let retrying = null;
 
   /**
    * Makes the browser's registered user scripts match storage: one registration per enabled JavaScript change
@@ -148,18 +165,32 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
    * the scripts await it, so "disabled" or "deleted" is true in the browser before they report success.
    *
    * It never rejects: when the browser refuses (for example Chrome's "Allow user scripts" is off, which rejects
-   * `getScripts`), the failure is persisted as pending, shown to the user and retried by `retry()`. A registration
-   * that could not be removed stays live until then. Resolves `{ ok, message }`.
+   * `getScripts`) or offers no API at all, the state stays dirty, is shown to the user and is retried by `retry()`.
+   * A registration that could not be removed stays live until then. Resolves `{ ok, message }`.
+   * With `onlyIfDirty`, the dirty check happens at the front of the queue.
    */
-  function sync() {
+  function sync({ onlyIfDirty = false } = {}) {
     const run = syncing.then(async () => {
+      if (onlyIfDirty && !(await load()).dirty) return { ok: true };
+      const started = generation;
       try {
-        if (await reconcile()) await setFailure(null);
+        if (!api()) {
+          // Without the API there is nothing to reconcile, unless a revocation is still owed: then say so.
+          if (!(await load()).dirty) return { ok: true };
+          throw new Error("The browser has not allowed user scripts, so changes cannot be applied yet.");
+        }
+        await reconcile();
+        failures = 0;
+        notBefore = 0;
+        // A change made while this ran is reconciled by its own queued sync, so it stays dirty until then.
+        if (generation === started) await saveState({ dirty: false, message: "" });
         return { ok: true };
       } catch (error) {
         const message = error?.message ?? String(error);
         console.warn("Perso XXL could not update user scripts:", message);
-        await setFailure({ pending: true, message }).catch(() => {});
+        failures += 1;
+        notBefore = Date.now() + Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (failures - 1));
+        await saveState({ dirty: true, message }).catch(() => {});
         return { ok: false, message };
       }
     });
@@ -167,21 +198,34 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
     return run;
   }
 
-  /** Runs `sync` only when an earlier one failed. Called on every background wake-up and page load. */
-  async function retry() {
-    return (await loadFailure()) ? sync() : { ok: true };
+  /**
+   * Called on every background wake-up and page load. Does nothing unless a reconcile is owed; at most one retry
+   * runs or waits at a time, and a retry that comes too soon is deferred to the end of the backoff.
+   */
+  function retry() {
+    if (retrying) return retrying;
+    const wait = notBefore - Date.now();
+    if (wait > 0) {
+      if (!retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          retry();
+        }, wait);
+      }
+      return Promise.resolve({ ok: false, deferred: true });
+    }
+    retrying = sync({ onlyIfDirty: true }).finally(() => { retrying = null; });
+    return retrying;
   }
 
-  /** The pending failure to show the user, or null. */
+  /** What the user should be told: whether the browser has applied every change yet. Never syncs. */
   async function syncStatus() {
-    const pending = await loadFailure();
-    return pending ? { pending: true, message: pending.message } : { pending: false };
+    const current = await load();
+    return current.dirty ? { pending: true, message: current.message } : { pending: false };
   }
 
-  /** Returns false when the browser offers no user scripts API (nothing to reconcile), true when reconciled. */
   async function reconcile() {
     const userScripts = api();
-    if (!userScripts) return false;
     const config = await settings();
     const wanted = new Map();
     if (config.enabled) {
@@ -204,15 +248,16 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
         }
       }
     }
-    const existing = new Set((await userScripts.getScripts()).map((script) => script.id).filter((id) => id.startsWith(REGISTRATION_PREFIX)));
+    const ours = async () => (await userScripts.getScripts()).filter((script) => script.id?.startsWith(REGISTRATION_PREFIX));
+    const existing = new Set((await ours()).map((script) => script.id));
     const stale = [...existing].filter((id) => !wanted.has(id));
-    const failures = [];
+    const problems = [];
     const attempt = async (task) => {
       try {
         await task();
         return true;
       } catch (error) {
-        failures.push(error);
+        problems.push(error);
         return false;
       }
     };
@@ -228,15 +273,22 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
     const fresh = ready.filter((script) => !existing.has(script.id));
     if (changed.length) await attempt(() => userScripts.update(changed));
     if (fresh.length) await attempt(() => userScripts.register(fresh));
-    // Worlds nothing uses any more: best effort, harmless if it fails.
+    // Worlds are only reset when no registration that really exists uses them: a removal that failed leaves its
+    // script live, and that script must keep its restrictive CSP and messaging-off configuration.
+    let after = null;
     try {
-      const inUse = new Set([...wanted.values()].map((script) => script.worldId));
+      after = await ours();
+      const inUse = new Set(after.map((script) => script.worldId));
       for (const { worldId } of (await userScripts.getWorldConfigurations?.()) ?? []) {
         if (worldId?.startsWith(WORLD_PREFIX) && !inUse.has(worldId)) await userScripts.resetWorldConfiguration(worldId);
       }
-    } catch {}
-    if (failures.length) throw new Error(`The browser did not accept the change to user scripts: ${failures[0].message}`);
-    return true;
+    } catch (error) {
+      // If the registrations cannot be read, nothing is reset and the state stays dirty.
+      if (!after) problems.push(error);
+    }
+    // What is actually registered must now be exactly what is wanted; anything else is not repaired yet.
+    if (after?.some((script) => !wanted.has(script.id)) && !problems.length) problems.push(new Error("a script that should be removed is still registered"));
+    if (problems.length) throw new Error(`The browser did not accept the change to user scripts: ${problems[0].message}`);
   }
 
   const belongsToOptions = (sender) =>
@@ -254,8 +306,10 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
         await updateSettings((current) => { delete current.sites[message.origin]; });
         break;
       case "status":
+        break;
+      case "retry":
         // The browser's own switch for user scripts may have changed since the last write.
-        await exclusive(sync);
+        await retry();
         break;
       default:
         throw new Error("Unknown script setting.");
@@ -355,9 +409,16 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
         // checks is synchronous at the end, so nothing can interleave between its last check and the write
         // starting: that is the point of no return. A cancellation arriving later cannot stop the save.
         const precommit = async () => {
-          const current = await browser.tabs.get(tab.id).catch(() => null);
           const latest = await settings();
+          // The tab lookup is the last await, and bounded: the checks after it are synchronous.
+          let timer;
+          const current = await Promise.race([
+            browser.tabs.get(tab.id).catch(() => null),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(null), TAB_LOOKUP_MS); }),
+          ]);
+          clearTimeout(timer);
           if (!stillAllowed(latest)) throw new Error("JavaScript permission changed. Ask again.");
+          if (signal?.aborted) throw new Error("JavaScript was not approved.");
           if (siteOf(current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
         };
         const saved = await store.saveScript(script, id, { precommit });
@@ -371,5 +432,5 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
     }
   }
 
-  return { save, sync, retry, syncStatus, settingsMessage, approvalMessage };
+  return { save, sync, retry, markDirty, syncStatus, settingsMessage, approvalMessage };
 }

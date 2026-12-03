@@ -913,11 +913,24 @@ async function main() {
         await setUserScriptsAccess(false);
         const off = await mcp.call("set_modification_enabled", { id: mod.id, enabled: false });
         expect(!off.isError, textOf(off));
-        const pending = await scriptSettings("status");
-        expect(pending.sync?.pending === true, `the failed revocation should be pending: ${JSON.stringify(pending)}`);
+        // Observe the state straight from storage and from the browser's own registrations: nothing here calls into
+        // the background, so nothing here can trigger the repair.
+        const observe = () => options.eval(`(async () => {
+          const stored = (await chrome.storage.local.get("javascriptSync")).javascriptSync;
+          let registered = null;
+          try { registered = (await chrome.userScripts.getScripts()).map((script) => script.id); } catch {}
+          return { dirty: stored?.dirty === true, registered };
+        })()`);
+        const owed = await observe();
+        expect(owed.dirty === true && owed.registered === null, `the failed revocation should be owed while the switch is off: ${JSON.stringify(owed)}`);
         await setUserScriptsAccess(true);
-        // Nothing woke the background when the switch came back: the periodic retry, tab events and page loads do.
-        await waitFor(async () => (await scriptSettings("status")).sync?.pending === false, 45_000, 500);
+        const stillLive = await observe();
+        expect(stillLive.registered?.length === 1, `the old registration should come back with the switch: ${JSON.stringify(stillLive)}`);
+        // Nothing woke the background when the switch came back: only its own wake-ups (30 s alarm, tab events) can repair it.
+        await waitFor(async () => {
+          const now = await observe();
+          return now.dirty === false && now.registered?.length === 0;
+        }, 60_000, 500);
         await reloadPage(page);
         await sleep(1500);
         expect(!(await page.eval("document.body.dataset.revokedRan")), "a script turned off while the browser switch was off ran again");

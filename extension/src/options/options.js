@@ -205,7 +205,7 @@ function wireJavaScriptSettings() {
       toggle.checked = config.enabled;
       status.textContent = config.enabled && !config.available ? help : "";
       if (config.sync?.pending) {
-        status.textContent = "Perso XXL couldn’t update the browser’s user scripts yet, so a script you turned off or deleted may still run. It will retry; reload the page after.";
+        status.textContent = "Your change is saved, but the browser has not applied it yet, so a script you turned off or deleted may still run on the next load. Perso XXL will retry; reload the page after.";
       }
       sites.replaceChildren(...Object.entries(config.sites).sort(([a], [b]) => a.localeCompare(b)).map(([origin, choice]) =>
         el(
@@ -232,7 +232,11 @@ function wireJavaScriptSettings() {
       status.textContent = error.message;
     }
   });
-  window.addEventListener("focus", () => update());
+  window.addEventListener("focus", () => update("retry"));
+  // The background reports whether the browser applied the changes; follow it live.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.javascriptSync) update();
+  });
   update();
 }
 

@@ -237,27 +237,36 @@ itself to make requests.
 and deleted scripts (and everything while JavaScript is off) and registers or updates the rest. Removals never depend on
 adding code, and code is only added or changed in a world that `configureWorld` accepted. The store awaits `sync()` inside
 a write only when that write changes which scripts should be registered, so a CSS save never fails (or gets retried into a
-duplicate) because of a script problem. `sync()` itself never rejects: when the browser refuses (for example Chrome's
-"Allow user scripts" switch is off and `getScripts()` rejects) the failure is saved as `javascriptSync: {pending: true}`
-in `chrome.storage.local`, shown in the panel's "This page" tab and the settings page, and retried on every background
-wake-up: startup, the 30 s reconnect alarm, tab activation and load-complete events, a content script reporting a page
-load, and the settings page's status check. A save from an agent tells the agent when registration is still pending.
+duplicate) because of a script problem. `sync()` itself never rejects. Registration intent changes (save, enable, disable,
+delete, the global toggle, a site policy change) first persist a dirty marker (`javascriptSync: {dirty, pending, message}`
+in `chrome.storage.local`), and only a successful reconcile against the real `getScripts()` result clears it. If the
+browser refuses (for example Chrome's "Allow user scripts" switch is off and `getScripts()` rejects) or the API is absent in
+a fresh context after a restart, the marker stays set, is shown in the panel's "This page" tab and on the settings page
+(which follows it live), and is retried on every background wake-up: startup, the 30 s reconnect alarm, tab activation and
+load-complete events, a content script reporting a page load, and the settings page regaining focus. Retries are coalesced
+into one, recheck the marker at the front of the serialized queue, and back off exponentially (1 s doubling to a 30 s cap).
+A world's configuration is only reset when no registration that actually exists (read after the unregister attempt) uses
+it, so a script whose removal failed keeps its restrictive CSP. Tool results and UI texts for disable and delete say
+whether the browser has applied the change or only saved it.
 
 Residual window: while the browser refuses, a registration that could not be removed stays live inside the browser.
 Nothing inside the user script world can safely check "am I still current" (messaging is off and the page could forge any
-signal the script could read), so there is no gate. After the browser switch comes back on, the first page load can still
-run the old code before a retry repairs it; later loads cannot. Turning a script off, deleting it or turning JavaScript
-off means it will not start on the next load once reconciliation succeeded. A script already running on an open page
-keeps running until that page is reloaded. Saving an approved script also takes effect on the next load. Saved entries
-with a malformed id (from an older version) are never registered but can still be deleted from the settings page.
+signal the script could read), so there is no gate. After the browser switch comes back on, a page that loads before the
+retry has run can still start the old code; this window is not covered by a test. Once reconciliation has succeeded
+(automatic recovery is covered by the Chromium e2e), the script will not start on later loads. Turning a script off,
+deleting it or turning JavaScript off means it will not start on the next load once reconciliation succeeded. A script
+already running on an open page keeps running until that page is reloaded. Saving an approved script also takes effect on
+the next load. Saved entries with a malformed id (from an older version) are never registered but can still be deleted
+from the settings page.
 
 The approval prompt keeps its single slot until the script and policy are committed; policy changes and that commit
 share one queue. The commit rechecks the toggle, the site policy, cancellation and the tab's current origin inside the
 storage write, immediately before it (`saveScript`'s `precommit`). That is the point of no return: a cancellation that
 arrives after it cannot undo the save, and the result is simply dropped. An MCP `notifications/cancelled` reaches the
-browser as `cancel_call` and denies a pending approval. Helpers announce this ability as the `cancel` feature: the MCP
-side refuses `save_javascript` through a helper that does not announce it (the user must run setup again), and the
-extension refuses to open an approval for a call that arrives over such a helper.
+browser as `cancel_call` and denies a pending approval. Both hops negotiate the `cancel` feature: the MCP process announces
+it in its IPC hello and the helper announces it to the MCP side and to the extension. `save_javascript` is refused unless
+both hops support it (the MCP side refuses through an old helper, the helper refuses an old MCP process, the extension
+refuses an old helper), each with an error that says to run setup again and restart the agent or browser.
 
 ## Transport: native messaging (`shared/protocol.js`, `bridge/`)
 
