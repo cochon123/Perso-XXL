@@ -5,6 +5,7 @@
 
 import { scopeMatches } from "../../../shared/modification.js";
 import { AGENT_PORT, RPC } from "../common/messages.js";
+import { BANNER_WARNING, ROW_WARNING, createUnverified } from "../common/script-pending.js";
 import { createStoreClient } from "../common/storage.js";
 import { dataUrl, takeImages } from "./images.js";
 import { markdownToDom } from "./markdown.js";
@@ -82,6 +83,7 @@ function createPanel({ store }) {
   let run = null; // the message being sent or answered: {text, picks, images, committed}
   let noticeTimer = 0;
   let pendingDelete = null;
+  const unverified = createUnverified(); // turned off or deleted here, not yet verified stopped by the browser
 
   /** Resolves with the content script's answer once it handled the request (undefined when it cannot be reached). */
   const sendToPage = (type, extra = {}) => chrome.runtime.sendMessage({ type, ...extra }).catch(() => {});
@@ -596,9 +598,8 @@ function createPanel({ store }) {
   function watchScriptSync() {
     const show = (state) => {
       ui.scriptNotice.hidden = !state?.pending;
-      ui.scriptNotice.textContent = state?.pending
-        ? "Your change is saved, but the browser has not applied it yet, so a script you turned off or deleted may still run on the next load. Perso XXL will retry; reload the page after."
-        : "";
+      ui.scriptNotice.textContent = state?.pending ? BANNER_WARNING : "";
+      if (!state?.pending && unverified.clear()) renderPageMods();
     };
     try {
       chrome.storage.local.get("javascriptSync").then((stored) => show(stored.javascriptSync), () => {});
@@ -617,8 +618,22 @@ function createPanel({ store }) {
   function renderPageMods() {
     ui.tabPage.textContent = pageMods.length ? `This page (${pageMods.length})` : "This page";
     ui.pageEmpty.hidden = pageMods.length > 0;
-    ui.pageList.replaceChildren(...pageMods.map(modRow));
+    const removed = unverified.deleted().filter((gone) => !pageMods.some((mod) => mod.id === gone.id));
+    ui.pageList.replaceChildren(
+      ...removed.map((gone) => h("li", { class: "mod off" }, h("div", { class: "mod-text" }, h("span", { class: "mod-title" }, gone.title), h("span", { class: "mod-request" }, ROW_WARNING)))),
+      ...pageMods.map(modRow),
+    );
   }
+
+  const turnOff = async (mod) => {
+    const turningOff = mod.enabled;
+    const updated = await store.setEnabled(mod.id, !mod.enabled);
+    if (turningOff && unverified.note(mod, updated?.applied)) renderPageMods();
+  };
+  const remove = async (mod) => {
+    const removed = await store.remove(mod.id);
+    if (unverified.note(mod, removed?.applied, { deleted: true })) renderPageMods();
+  };
 
   function modRow(mod) {
     const confirming = pendingDelete === mod.id;
@@ -633,13 +648,13 @@ function createPanel({ store }) {
           role: "switch",
           "aria-checked": String(mod.enabled),
           "aria-label": `${mod.title}: ${mod.enabled ? "on" : "off"}`,
-          onClick: () => store.setEnabled(mod.id, !mod.enabled),
+          onClick: () => turnOff(mod),
         },
         h("span", { class: "knob" }),
       ),
-      h("div", { class: "mod-text" }, h("span", { class: "mod-title" }, mod.title), mod.javascript ? h("span", { class: "script-badge", title: "Starts on the next page load. Turning it off or deleting it does not stop a copy already running until you reload." }, "JavaScript") : null, mod.request ? h("span", { class: "mod-request" }, mod.request) : null),
+      h("div", { class: "mod-text" }, h("span", { class: "mod-title" }, mod.title), mod.javascript ? h("span", { class: "script-badge", title: "Starts on the next page load. Turning it off or deleting it does not stop a copy already running until you reload." }, "JavaScript") : null, mod.request ? h("span", { class: "mod-request" }, mod.request) : null, unverified.warns(mod.id) ? h("span", { class: "mod-request" }, ROW_WARNING) : null),
       confirming
-        ? h("button", { type: "button", class: "danger", onClick: () => store.remove(mod.id) }, "Delete?")
+        ? h("button", { type: "button", class: "danger", onClick: () => remove(mod) }, "Delete?")
         : iconButton("trash", `Delete ${mod.title}`, () => askDelete(mod.id)),
     );
   }

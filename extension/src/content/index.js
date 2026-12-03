@@ -6,6 +6,7 @@ import { errorResult, textResult, untrusted } from "../../../shared/tools.js";
 import { RPC } from "../common/messages.js";
 import { createStoreClient, formatErrors } from "../common/storage.js";
 import { createEngine } from "./engine.js";
+import { nudgeIfPending } from "./script-retry.js";
 import { createPanelHost } from "./panel-host.js";
 import { describeReport } from "./report-text.js";
 import { describeElement, findElements, readPage } from "./snapshot.js";
@@ -26,7 +27,7 @@ function start() {
       ? new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }))
       : Promise.resolve();
 
-  chrome.runtime.sendMessage({ type: RPC.PAGE_LOADED }).catch(() => {});
+  nudgeIfPending({ storage: chrome.storage.local, send: () => chrome.runtime.sendMessage({ type: RPC.PAGE_LOADED }) });
 
   const hostname = location.hostname;
   store.list({ host: hostname }).then((mods) => engine.setModifications(mods));

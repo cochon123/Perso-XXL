@@ -12,7 +12,9 @@ export function listenForStoreWrites(store, onMessage = chrome.runtime.onMessage
       return false;
     }
     store[message.method](...message.args).then(
-      (result) => sendResponse({ result }),
+      // `applied` is the reconcile verdict of a JavaScript change (not part of the data), so the dashboards can tell
+      // "saved" from "the browser stopped it".
+      (result) => sendResponse({ result, applied: result?.applied }),
       (error) => sendResponse({ error: error?.message ?? String(error) }),
     );
     return true;

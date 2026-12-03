@@ -243,6 +243,13 @@ select:focus {
   color: #6ee7a0;
 }
 
+.mod-warning {
+  flex-basis: 100%;
+  margin: 4px 0 0;
+  color: #b45309;
+  font-size: 13px;
+}
+
 .bad {
   color: #ff8a9b;
 }

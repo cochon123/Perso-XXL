@@ -243,8 +243,10 @@ Reconciliation is level-triggered (`common/script-intent.js`, `background/site-s
   it, and the store shares it. A write that changes which scripts should be registered runs the reconcile inside its own
   task, so "disabled" or "deleted" is true in the browser before the call reports success. CSS-only writes never touch it.
 - Anything that may change the desired scripts just requests a reconcile: a `storage.onChanged` whose JavaScript part
-  (id, enabled, source, origin) or global toggle changed (a clear included, whoever made the change), startup, the retry
-  alarm, tab events and page loads while the last reconcile was not clean, and the browser's own `permissions.onAdded` /
+  (id, enabled, source, origin) or global toggle changed (a clear included, whoever made the change), startup,
+  the 30 s alarm and page loads while the last reconcile was not clean (a content script only reports a load when it
+  reads `javascriptSync.pending` from storage; there are no tab listeners, so users who never opt in never wake the
+  background), and the browser's own `permissions.onAdded` /
   `onRemoved` for `userScripts` (Firefox: granting or revoking drops or restores what we believed). Requests are coalesced: one running, at most
   one waiting. There is no echo detection: our own writes are just more requests that find nothing to do.
 - Without usable access (no API, or Chrome's "Allow user scripts" is off and every call rejects) nothing can be diffed.
@@ -261,6 +263,9 @@ Reconciliation is level-triggered (`common/script-intent.js`, `background/site-s
   await, then a synchronous final check of permission, access, clear generation, cancellation and origin, made in the same
   continuation that calls `set()`) is immediately followed by the single write, which stores the script and, for "always on this site", the site decision together (all or nothing). That is
   the point of no return; a cancellation after it cannot undo the save.
+- The settings page and the panel show the same verdict: a turned-off or deleted JavaScript change whose removal was not
+  verified keeps an inline warning at its row (a deleted one stays as a placeholder), and a banner at the top follows
+  `javascriptSync.pending` live; both clear when nothing is pending any more.
 - Tool results for disable, delete and save report what the reconcile that ran with the change verified (the store returns
   its verdict to the caller): "stopped" is said only when the registrations the browser reported afterwards match what
   storage asks for, never from the stored status. Residual window of the approval commit: a storage clear bumps an

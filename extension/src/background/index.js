@@ -66,7 +66,9 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 // Registered user scripts live in the browser: check them against storage whenever the background starts.
 const reconcileScripts = () => scripts.sync();
-// While an earlier update of the browser's user scripts failed, try again whenever the background has a reason to run.
+// While an earlier update of the browser's user scripts is pending, look again on the 30 s alarm, on permission changes
+// and when a page load reports it (the content script only does while the pending flag is set). There are no tab
+// listeners: they would wake the background on every tab change for users who never use JavaScript.
 const retryScripts = () => scripts.retry().catch(() => {});
 
 chrome.runtime.onInstalled.addListener(({ reason }) => {
@@ -86,10 +88,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => history.clear(tabId));
-chrome.tabs.onActivated.addListener(retryScripts);
-chrome.tabs.onUpdated.addListener((_tabId, change) => {
-  if (change.status === "complete") retryScripts();
-});
 
 const helperStatus = () => ({ helper: helper.status() });
 

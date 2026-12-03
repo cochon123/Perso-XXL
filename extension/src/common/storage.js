@@ -226,7 +226,8 @@ export function createStoreClient({
   const write = (method) => async (...args) => {
     const reply = await sendMessage({ type: RPC.STORE_WRITE, method, args });
     if (!reply || reply.error) throw new Error(reply?.error ?? "The Perso XXL background did not answer.");
-    return reply.result;
+    const { result, applied } = reply;
+    return result && typeof result === "object" && applied ? Object.defineProperty(result, "applied", { value: applied, enumerable: false }) : result;
   };
   const { getSettings, list, get, watch, watchSettings } = store;
   return { getSettings, list, get, watch, watchSettings, ...Object.fromEntries(WRITE_METHODS.map((m) => [m, write(m)])) };

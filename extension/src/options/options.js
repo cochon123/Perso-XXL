@@ -7,6 +7,7 @@ import {
 import { RPC } from "../common/messages.js";
 import { requestDataConsent } from "../common/data-consent.js";
 import { API_PROVIDERS, LOCAL_PROVIDERS, isLocalProvider, testProvider } from "../common/providers.js";
+import { BANNER_WARNING, ROW_WARNING, createUnverified } from "../common/script-pending.js";
 import { createStoreClient } from "../common/storage.js";
 
 const store = createStoreClient();
@@ -251,6 +252,28 @@ function groupBySite(mods) {
   return [...sites].sort(([a], [b]) => a.localeCompare(b));
 }
 
+const unverified = createUnverified();
+let shownMods = [];
+
+function showMods(mods) {
+  shownMods = mods;
+  renderMods(mods);
+}
+
+/** The banner at the top follows `javascriptSync.pending`; when nothing is pending any more the row warnings go too. */
+function watchScriptBanner() {
+  const banner = $("#script-banner");
+  const show = (state) => {
+    banner.hidden = !state?.pending;
+    banner.textContent = state?.pending ? BANNER_WARNING : "";
+    if (!state?.pending && unverified.clear()) renderMods(shownMods);
+  };
+  chrome.storage.local.get("javascriptSync").then((stored) => show(stored.javascriptSync), () => {});
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.javascriptSync) show(changes.javascriptSync.newValue);
+  });
+}
+
 function modRow(mod) {
   const details = el("pre", { hidden: true }, mod.javascript ?? JSON.stringify({ scope: mod.scope, css: mod.css, rules: mod.rules }, null, 2));
   const switchBtn = el("button", {
@@ -259,14 +282,22 @@ function modRow(mod) {
     role: "switch",
     "aria-checked": String(mod.enabled),
     "aria-label": `${mod.title}: ${mod.enabled ? "on" : "off"}`,
-    onClick: () => store.setEnabled(mod.id, !mod.enabled),
+    onClick: async () => {
+      const turningOff = mod.enabled;
+      const updated = await store.setEnabled(mod.id, !mod.enabled);
+      if (turningOff && unverified.note(mod, updated?.applied)) renderMods(shownMods);
+    },
   });
   const viewBtn = el("button", { type: "button", onClick: () => {
     details.hidden = !details.hidden;
     viewBtn.textContent = details.hidden ? "View" : "Hide";
   } }, "View");
   const deleteBtn = el("button", { type: "button", onClick: () => {
-    if (deleteBtn.classList.contains("danger")) return store.remove(mod.id);
+    if (deleteBtn.classList.contains("danger")) {
+      return store.remove(mod.id).then((removed) => {
+        if (unverified.note(mod, removed?.applied, { deleted: true })) renderMods(shownMods);
+      });
+    }
     deleteBtn.classList.add("danger");
     deleteBtn.textContent = "Really delete?";
     setTimeout(() => {
@@ -282,17 +313,25 @@ function modRow(mod) {
     viewBtn,
     deleteBtn,
     details,
+    unverified.warns(mod.id) ? el("p", { class: "mod-warning", role: "status" }, ROW_WARNING) : null,
   );
+}
+
+/** A deleted JavaScript change the browser has not verified gone stays visible, with its warning. */
+function removedRow(mod) {
+  return el("div", { class: "mod off" }, el("div", { class: "mod-text" }, el("strong", {}, mod.title), el("span", { class: "pill" }, "Deleted"), el("p", { class: "mod-warning", role: "status" }, ROW_WARNING)));
 }
 
 function renderMods(mods) {
   const container = $("#mods");
+  const removed = unverified.deleted().filter((gone) => !mods.some((mod) => mod.id === gone.id)).map(removedRow);
   if (!mods.length) {
-    container.replaceChildren(el("p", { class: "hint" }, "Nothing yet. Open a website, click the Perso XXL button, and ask for a change."));
+    container.replaceChildren(...removed, ...(removed.length ? [] : [el("p", { class: "hint" }, "Nothing yet. Open a website, click the Perso XXL button, and ask for a change.")]));
     return;
   }
   const open = new Set([...container.querySelectorAll("details.site[open]")].map((d) => d.dataset.host));
   container.replaceChildren(
+    ...removed,
     ...groupBySite(mods).map(([host, list]) =>
       el(
         "details",
@@ -349,8 +388,9 @@ async function init() {
 
   settings = await store.getSettings();
   renderSettings();
-  renderMods(await store.list());
-  store.watch(renderMods);
+  showMods(await store.list());
+  store.watch(showMods);
+  watchScriptBanner();
 
   initPermission();
   refreshHelper(true);
