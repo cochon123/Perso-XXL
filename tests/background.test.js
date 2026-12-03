@@ -523,7 +523,7 @@ describe("agent runner", () => {
     const dispatcher = { run: vi.fn(async () => ({ content: [{ type: "text", text: "tool ok" }] })) };
     const events = [];
     const runner = createAgentRunner({ store, history, dispatcher, bridges, fetchFn, ...extra });
-    const send = (text) => runner.run({ tab: sender, text, signal: new AbortController().signal, emit: (e) => events.push(e) });
+    const send = (text, images) => runner.run({ tab: sender, text, images, signal: new AbortController().signal, emit: (e) => events.push(e) });
     return { send, events, history, dispatcher, store };
   };
 
@@ -563,7 +563,7 @@ describe("agent runner", () => {
     };
     const { send, events } = await setup({ provider: "codex" }, bridges);
     await send("hide shorts");
-    expect(events.map((e) => e.kind)).toEqual(["tool", "text", "done"]);
+    expect(events.map((e) => e.kind)).toEqual(["accepted", "tool", "text", "done"]);
     expect(bridges.startAgentRun).toHaveBeenCalledWith(expect.objectContaining({ agent: "codex", prompt: "hide shorts", tabId: 5 }));
   });
 
@@ -594,6 +594,45 @@ describe("agent runner", () => {
     expect(events.at(-1)).toMatchObject({ kind: "error", code: "no_data_consent" });
     expect(events.at(-1).message).toContain("OpenAI");
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("tells the user to update an old helper instead of dropping their images", async () => {
+    const png = { mimeType: "image/png", data: "x" };
+    const bridges = { findAgent: vi.fn((_agent, opts) => (opts?.feature ? null : {})), status: () => [{}], scan: async () => {}, startAgentRun: vi.fn() };
+    const { send, events } = await setup({ provider: "claude" }, bridges);
+    await send("look", [png]);
+    expect(bridges.startAgentRun).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: "error", message: expect.stringMatching(/out of date.*images/s) });
+  });
+
+  it("does not start a local run when Stop came while it looked for a bridge", async () => {
+    let found = false;
+    let finishScan;
+    const bridges = {
+      findAgent: () => (found ? {} : null),
+      status: () => [],
+      isUnpaired: () => false,
+      scan: () => new Promise((resolve) => (finishScan = () => ((found = true), resolve()))),
+      startAgentRun: vi.fn(),
+    };
+    const { store, history } = await setup({ provider: "claude" }, bridges);
+    const events = [];
+    const abort = new AbortController();
+    const runner = createAgentRunner({ store, history, dispatcher: { run: vi.fn() }, bridges });
+    const running = runner.run({ tab: sender, text: "hi", signal: abort.signal, emit: (e) => events.push(e) });
+    await vi.waitFor(() => expect(finishScan).toBeTypeOf("function"));
+    abort.abort(); // Stop, or the tab navigated
+    finishScan();
+    await running;
+    expect(bridges.startAgentRun).not.toHaveBeenCalled();
+    expect(events).toEqual([{ kind: "done", text: "", cancelled: true }]);
+  });
+
+  it("emits accepted only once the run really starts, never for a refused message", async () => {
+    const { send, events } = await setup({}, undefined);
+    await send("hi");
+    expect(events.map((e) => e.kind)).toEqual(["error"]);
   });
 
   it("passes the panel's tab id to tools", async () => {
@@ -693,7 +732,7 @@ describe("bridge client", () => {
     await scanned;
     await vi.waitFor(() => expect(a.sent).toHaveLength(2));
     expect(a.sent[1]).toEqual({ type: MSG.AUTH, proof: await extensionProof(SECRET, a.lastReceived.nonce) });
-    expect(client.status()).toEqual([{ port: 47820, role: "serve", protocol: PROTOCOL_VERSION, bridgeVersion: "9", agents: ["claude"] }]);
+    expect(client.status()).toEqual([{ port: 47820, role: "serve", protocol: PROTOCOL_VERSION, bridgeVersion: "9", agents: ["claude"], features: [] }]);
     expect(client.findAgent("claude")).not.toBeNull();
     expect(client.findAgent("codex")).toBeNull();
 
@@ -805,6 +844,27 @@ describe("bridge client", () => {
     a.receive({ type: MSG.AGENT_EVENT, id: request.id, event: { kind: "text", text: "hi" } });
     a.close();
     expect(events.map((e) => e.kind)).toEqual(["text", "error"]);
+  });
+
+  it("adds the user's images to agent_run only when there are some", async () => {
+    const { client, socket: a } = await pairedConnection({ agents: ["claude"], features: ["images"] });
+    const png = { mimeType: "image/png", data: "iVBORw0KGgo=" };
+    client.startAgentRun({ agent: "claude", prompt: "p", tabId: 3, onEvent() {} });
+    expect(a.sent.at(-1)).not.toHaveProperty("images");
+    client.startAgentRun({ agent: "claude", prompt: "p", tabId: 3, images: [png], onEvent() {} });
+    expect(a.sent.at(-1)).toMatchObject({ type: MSG.AGENT_RUN, images: [png] });
+  });
+
+  it("only gives image runs to a bridge that announces the images feature", async () => {
+    const { client, socket: old } = await pairedConnection({ agents: ["claude"] }); // a helper from before images (no `features`)
+    expect(client.status()[0].features).toEqual([]);
+    expect(client.findAgent("claude")).not.toBeNull();
+    expect(client.findAgent("claude", { feature: "images" })).toBeNull();
+    const before = old.sent.length;
+    expect(() => client.startAgentRun({ agent: "claude", prompt: "p", tabId: 1, images: [{ mimeType: "image/png", data: "x" }], onEvent() {} })).toThrow(/with images/);
+    expect(old.sent).toHaveLength(before); // nothing was sent to it
+    client.startAgentRun({ agent: "claude", prompt: "p", tabId: 1, onEvent() {} }); // plain runs still work
+    expect(old.sent.at(-1)).toMatchObject({ type: MSG.AGENT_RUN });
   });
 
   it("sends agent_cancel", async () => {

@@ -129,16 +129,50 @@ live in the page's DOM tree at all, not even in a closed shadow root.
   open/close (Alt+Shift+P, toolbar button, Escape or close inside the panel) and drag. It also keeps the
   element picker (it must run in the page) and the list of picked elements.
 - **Messages** (`common/messages.js`). Never `window.postMessage`: pages can post messages too.
-  - panel → content script: `PANEL_READY`, `PANEL_CLOSE`, `PICKER_START`, `PICKER_REMOVE`. Content scripts cannot
+  - panel → content script: `PANEL_READY`, `PANEL_CLOSE`, `PICKER_START`, `PICKER_DONE`, `PICKER_CANCEL`, `PICKER_REMOVE {id}`,
+    `PICKER_HIGHLIGHT {id?}`, `PICKER_REVEAL {id}`, `PICKER_CLEAR {ids?}`. Content scripts cannot
     receive `runtime.sendMessage`, so these go to the background (`background/panel-relay.js`), which accepts them
     only from the panel page inside a tab frame (`sender.tab`, `frameId > 0`, `sender.url` = panel page) and forwards
-    them to frame 0 of that same tab with `tabs.sendMessage`.
-  - content script → panel: `PAGE_STATE {open, url, chips}` via `runtime.sendMessage`, which reaches every extension
-    page; the panel ignores it unless `sender.tab.id` is its own tab, `sender.frameId` is 0 and `sender.id` is this
-    extension. Sent when the panel opens/closes, on URL changes, when picks change, and in reply to `PANEL_READY`.
-- **Picker flow.** Pick button → `PICKER_START` → the content script hides the frame and starts the picker → each
-  pick becomes `{id, label}` in `PAGE_STATE.chips` → the panel renders chips; `get_user_selection` reads the real
-  elements held by the content script; removing a chip sends `PICKER_REMOVE {id}`.
+    them to frame 0 of that same tab with `tabs.sendMessage`, and answers the panel (`{ok}`) only once the
+    content script has handled the request, so the panel can wait for a change of the selection to have happened.
+  - content script → panel: `PAGE_STATE {open, url, picking, chips}`. The content script sends it with `runtime.sendMessage`;
+    Firefox does not deliver that to an extension frame embedded in a web page, so the background (`panel-relay.js`
+    `handleState`) accepts it only from the top frame's content script (not from the panel, not from a page frame),
+    keeps just the known fields and re-sends it with `tabs.sendMessage(tabId, {…, tabId})`, which reaches the panel in
+    both browsers. The panel ignores anything with a `sender.tab`, from another extension, or whose `tabId` is not its own.
+    Sent when the panel opens/closes, on URL changes, when picking starts/ends or the picks change, and in reply to `PANEL_READY`.
+- **Picker flow.** Pick button → `PICKER_START` → the content script shrinks the frame to a 72px strip (the panel then shows
+  the pressed pick button and the hint "Click an element on the page · Shift+click for several · Esc to cancel", with
+  Done/Cancel) and starts the picker. A plain click picks and ends; Shift+click picks (again on a picked element: unpicks)
+  and keeps going; Enter/Done keeps the round's picks and ends; Esc/Cancel ends and takes back that round's picks.
+  The picker only reacts to events with `isTrusted` true: a page script cannot fabricate picks, Shift+clicks, Enter
+  or Escape. Each pick becomes `{id, label}` in `PAGE_STATE.chips`; the panel renders numbered chips ("Attached to your next
+  message"). `get_user_selection` reads the real elements held by the content script. Pointing at a chip sends
+  `PICKER_HIGHLIGHT`, clicking it `PICKER_REVEAL` (scroll into view), × sends `PICKER_REMOVE {id}`.
+  A run is bound to the selection it was sent with: Send first waits for pending attachments and for the page to have
+  acknowledged earlier chip removals, then records the chip ids. When the run ends with an answer the panel sends
+  `PICKER_CLEAR {ids}` for exactly those ids (not earlier: the agent may call `get_user_selection` during the run) and
+  keeps Send locked until that is acknowledged, so a follow-up cannot reuse them. An error or Stop keeps the picks.
+- **Page overlay** (`content/overlay.js`, `marks.js`, `picker.js`). Everything Perso XXL draws on the page (hover box and
+  label, the outline and numbered badge of each picked element) lives in one `<pxxl-overlay data-pxxl-ui>` host with a
+  closed shadow root, so page selectors, `read_page`, `find_elements` and modification rules cannot see or match it; the
+  host's inline `!important` styles keep page or modification CSS from hiding it. Styles are an adopted constructable
+  stylesheet (never a `<style>`) and positions are set through `el.style`, which strict CSPs allow. Marks follow
+  scroll/resize (and a 400 ms layout watch) and are dropped when their element leaves the DOM.
+- **Images in the composer** (`panel/images.js`, `shared/images.js`). Pasted (clipboard) or dropped image files are
+  accepted as png/jpeg/webp/gif only, decoded and, when larger than 1568px on the long side or 3 MB, re-encoded through a
+  canvas (a GIF that already fits stays untouched, otherwise it becomes a PNG), at most 4 per message, 8 MB in total.
+  Before decoding, the header (PNG IHDR, GIF screen, WebP VP8/VP8L/VP8X, JPEG SOF; `imageDimensionsOf` in
+  `shared/images.js`, no other container validation) gives the pixel count, and images over 40 megapixels are refused
+  there, in the background and in the bridge. Batches of pasted/dropped files are processed one at a time. Others are refused with an inline message.
+  Send waits for batches still being processed; the draft (text, images, picked elements) is cleared only when the
+  background answers `{kind:"accepted"}`, which the runner emits once configuration, consent, a capable bridge and the
+  image check have passed. Any refusal before that leaves the draft untouched.
+  The panel posts `{type:"run", text, images:[{mimeType, data(base64)}]}` on the agent port; the background validates
+  again (`sanitizeImages`: mime allowlist, base64, magic bytes must match the type, 3 MB each / 8 MB total).
+  BYOK: images become `image_url` data-URL parts of the user message, labelled as the user's own (screenshots are labelled
+  untrusted page content); history keeps only a note like `[2 images]`; a 4xx whose body mentions images shows "This
+  model can't read images…". Local: see `agent_run` below.
 - **Hostile pages.** The iframe is in a shadow tree, so it is not in `window.frames` and the page has no handle on it;
   as defence in depth, a second `load` event on the iframe (something navigated it) makes the content script discard
   and rebuild it. If the panel page never reports `PANEL_READY` within 5 s (for example a site's CSP blocked the
@@ -191,9 +225,17 @@ Text returned from pages is untrusted and is wrapped with a short
   - bridge → ext `call {id, tool, args}`; ext → bridge `result {id, result}`.
   - `ping` / `pong` every 20 s (also keeps the Chrome service worker alive).
   - bridge → ext `rescan` (a new bridge port just came up).
-  - (only after the handshake) ext → bridge `agent_run {id, agent:"claude"|"codex", prompt, tabId}`; bridge → ext
+  - (only after the handshake) ext → bridge `agent_run {id, agent:"claude"|"codex", prompt, tabId, images?}` where `images` is
+    an optional array (≤ 4) of `{mimeType, data (base64)}`, validated again by the bridge. The bridge's hello carries
+    `features` (currently `["images"]`; absent on helpers that predate it). The extension sends `images` only to a bridge
+    that lists `"images"`, and otherwise tells the user to update the helper rather than let it drop them silently.
+    (The transport is being replaced by native messaging on another branch, which carries the flag forward.) bridge → ext
     `agent_event {id, event}` where `event` is `{kind:"text", text}` | `{kind:"tool", name}` |
     `{kind:"done", text}` | `{kind:"error", message}`; ext → bridge `agent_cancel {id}`.
+
+For images, Claude Code gets `--input-format stream-json` and one user message on stdin with `image` content blocks
+(`-p` has no flag to attach a file); Codex gets each image written into the run's temp dir (removed afterwards) and
+`--image <file>` per image. Runs without images are unchanged.
 
 `agent_run` makes the bridge spawn the official CLI non-interactively in an empty temp dir, with
 Perso XXL as its only MCP server (a child `perso-xxl mcp --pin-key <keyId> --lock-tab <tabId>` process), and the

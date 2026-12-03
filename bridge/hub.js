@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { WebSocketServer } from "ws";
 import { isNonce, bridgeProof, extensionProof, newNonce, safeEqual } from "../shared/pairing.js";
 import {
+  BRIDGE_FEATURES,
   AUTH_TIMEOUT_MS,
   CALL_TIMEOUT_MS,
   EXTENSION_WAIT_MS,
@@ -134,6 +135,7 @@ export class Hub extends EventEmitter {
         role: this.role,
         bridgeVersion: BRIDGE_VERSION,
         agents: detectAgents(),
+        features: BRIDGE_FEATURES,
         ...(this.lockTabId !== null && { lockTabId: this.lockTabId }),
         proof: await bridgeProof(secret, msg.nonce),
         nonce: session.bridgeNonce,

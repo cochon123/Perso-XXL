@@ -36,4 +36,11 @@ export const MSG = Object.freeze({
   AGENT_CANCEL: "agent_cancel",
 });
 
+/**
+ * Optional abilities a bridge announces in its hello (`features`). A bridge from before a feature existed does not
+ * list it, so the extension never sends it something it would silently drop.
+ */
+export const FEATURES = Object.freeze({ IMAGES: "images" });
+export const BRIDGE_FEATURES = Object.freeze([FEATURES.IMAGES]);
+
 export const LOCAL_AGENTS = ["claude", "codex"];

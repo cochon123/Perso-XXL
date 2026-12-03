@@ -1,8 +1,11 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createOverlay } from "../extension/src/content/overlay.js";
 import { createPicker, resolvePickTarget } from "../extension/src/content/picker.js";
 
 let picker;
+let overlay;
+let onDone;
 let onPick;
 let onCancel;
 
@@ -19,8 +22,14 @@ beforeEach(() => {
     <div id="empty"><div id="empty-inner"><div id="empty-deepest"></div></div></div>`;
   onPick = vi.fn();
   onCancel = vi.fn();
-  picker = createPicker({ document, window, onPick, onCancel });
+  onDone = vi.fn();
+  overlay = createOverlay({ document, mode: "open" });
+  // happy-dom events are never "trusted"; the real default is exercised below.
+  picker = createPicker({ document, window, overlay, onPick, onDone, onCancel, isTrusted: () => true });
 });
+
+/** Our nodes live in the overlay's shadow root, out of reach of the page's own queries. */
+const overlayRoot = () => document.querySelector("pxxl-overlay")?.shadowRoot ?? null;
 
 afterEach(() => picker.stop());
 
@@ -33,22 +42,30 @@ describe("resolvePickTarget", () => {
 });
 
 describe("createPicker", () => {
-  it("adds and removes its own ui", () => {
+  it("draws in an overlay the page cannot query, and cleans it up", () => {
     expect(picker.isActive()).toBe(false);
     picker.start();
     expect(picker.isActive()).toBe(true);
-    const ui = [...document.querySelectorAll("[data-pxxl-ui]")];
-    expect(ui.length).toBeGreaterThanOrEqual(2);
-    expect(ui.every((el) => el.style.pointerEvents === "none")).toBe(true);
+    const host = document.querySelector("pxxl-overlay");
+    expect(host.hasAttribute("data-pxxl-ui")).toBe(true);
+    expect(document.querySelectorAll("div")).toHaveLength(3); // the fixture's own divs only
+    expect(overlayRoot().querySelectorAll("div").length).toBeGreaterThanOrEqual(2);
     picker.stop();
-    expect(document.querySelectorAll("[data-pxxl-ui]")).toHaveLength(0);
+    expect(document.querySelector("pxxl-overlay")).toBeNull();
     expect(picker.isActive()).toBe(false);
   });
 
   it("highlights the hovered element with a label", () => {
     picker.start();
     fire(document.getElementById("text"), "mousemove");
-    expect(document.documentElement.textContent).toContain("p#text");
+    expect(overlayRoot().textContent).toContain("p#text");
+    expect(overlayRoot().querySelector(".hover").style.display).toBe("block");
+  });
+
+  it("ignores the pointer over its own ui", () => {
+    picker.start();
+    fire(document.querySelector("pxxl-overlay"), "mousemove");
+    expect(overlayRoot().querySelector(".hover").style.display).toBe("none");
   });
 
   it("picks on click, swallows the event and stops", () => {
@@ -78,6 +95,38 @@ describe("createPicker", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(picker.isActive()).toBe(false);
     expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("enter ends picking and keeps what was picked", () => {
+    picker.start();
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(picker.isActive()).toBe(false);
+  });
+
+  it("ignores events a page script dispatched (isTrusted false) and lets the page have them", () => {
+    const real = createPicker({ document, window, overlay, onPick, onDone, onCancel }); // default trust check
+    real.start();
+    const pageHandler = vi.fn();
+    document.getElementById("link").addEventListener("click", pageHandler);
+    const click = fire(document.getElementById("text"), "click");
+    fire(document.getElementById("text"), "click", { shiftKey: true });
+    fire(document.getElementById("text"), "mousemove");
+    for (const key of ["Escape", "Enter"]) document.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    expect(onPick).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(real.isActive()).toBe(true);
+    expect(click.defaultPrevented).toBe(false); // not swallowed: it is the page's own event
+    expect(overlayRoot().querySelector(".hover").style.display).toBe("none");
+    // The same events, when they are the user's, work.
+    const trusted = createPicker({ document, window, overlay, onPick, onDone, onCancel, isTrusted: (e) => e.type !== "never" });
+    real.stop();
+    trusted.start();
+    fire(document.getElementById("text"), "click");
+    expect(onPick).toHaveBeenCalledTimes(1);
+    trusted.stop();
   });
 
   it("does nothing after stop", () => {

@@ -15,18 +15,20 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { runUiChecks } from "./ui-checks.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const BRIDGE = join(ROOT, "bridge", "cli.js");
 const EXT_DIR = join(ROOT, "dist", "chrome");
 const CHROME = process.env.PXXL_CHROME ?? "/home/cochon/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome";
+const SHOT_DIR = process.env.PXXL_SHOT_DIR ?? "/tmp/pxxl-ui-shots";
 const argv = new Set(process.argv.slice(2));
 const AGENT_RUNS = Number((process.argv.find((a) => a.startsWith("--agent-runs=")) ?? "--agent-runs=2").split("=")[1]);
 
@@ -179,12 +181,13 @@ class Cdp {
     };
   }
 
-  async send(method, params = {}) {
+  /** `sessionId` addresses a target attached through this (browser-level) connection with flatten:true. */
+  async send(method, params = {}, sessionId) {
     await this.opened;
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId && { sessionId }) }));
     });
   }
 
@@ -352,6 +355,94 @@ async function expectState(cdp, label, pred, timeoutMs = 10_000) {
   } catch {
     throw new Error(`${label}: ${last ? describe(last) : "no page state"}`);
   }
+}
+
+// ------------------------------------------------------------------ chat panel UI checks (ui-checks.mjs)
+
+/** Lets ui-checks.mjs drive this Chromium: the page over its own CDP session, the panel iframe over a second one. */
+async function chromiumUiEnv({ port, page, tabId, bridge }) {
+  const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+  const browser = new Cdp(version.webSocketDebuggerUrl);
+  let panelSession = null;
+  let panelOrigin = null;
+
+  const panelEval = async (expression, { gesture = false } = {}) => {
+    const r = await browser.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: gesture }, panelSession);
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  };
+  const key = (target, sessionId, params) => target.send("Input.dispatchKeyEvent", params, sessionId);
+
+  return {
+    browser: "chromium",
+    canSend: true,
+    check,
+    expect,
+    waitFor,
+    sleep,
+    log,
+    textOf,
+    callTool: (name, args) => bridge.call(name, { tabId, ...args }),
+    page: {
+      eval: (expression) => page.eval(expression),
+      move: (x, y) => page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
+      async click(x, y, { shift = false } = {}) {
+        const modifiers = shift ? 8 : 0;
+        await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
+        await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1, modifiers });
+        await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1, modifiers });
+      },
+      async key(name) {
+        const codes = { Escape: 27, Enter: 13 };
+        const base = { key: name, code: name, windowsVirtualKeyCode: codes[name] };
+        await key(page, undefined, { type: "keyDown", ...base });
+        await key(page, undefined, { type: "keyUp", ...base });
+      },
+    },
+    panel: {
+      eval: panelEval,
+      /** Run `expression` (which writes to the clipboard) with clipboard permission and a user gesture. */
+      async writeClipboard(expression) {
+        await browser.send("Browser.grantPermissions", { origin: panelOrigin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+        await panelEval(expression, { gesture: true });
+      },
+      async paste() {
+        const base = { key: "v", code: "KeyV", windowsVirtualKeyCode: 86, modifiers: 2, commands: ["paste"] };
+        await key(browser, panelSession, { type: "keyDown", ...base });
+        await key(browser, panelSession, { type: "keyUp", ...base });
+      },
+    },
+    async open() {
+      const worker = await connectToWorker(port);
+      try {
+        await worker.eval(`chrome.tabs.sendMessage(${tabId}, { type: "pxxl:toggle-panel" }).then(() => "ok")`);
+      } finally {
+        worker.close();
+      }
+      const target = await waitFor(async () => {
+        const { targetInfos } = await browser.send("Target.getTargets");
+        return targetInfos.find((t) => t.type === "iframe" && /^chrome-extension:\/\/[^/]+\/panel\/panel\.html/.test(t.url));
+      }, 15_000, 250);
+      panelOrigin = `chrome-extension://${new URL(target.url).host}`;
+      panelSession = (await browser.send("Target.attachToTarget", { targetId: target.targetId, flatten: true })).sessionId;
+      await waitFor(() => panelEval("document.readyState === 'complete' && !!document.querySelector('.panel')"), 15_000, 200);
+    },
+    async screenshot(name) {
+      const { data } = await page.send("Page.captureScreenshot", { format: "png" });
+      await mkdir(SHOT_DIR, { recursive: true });
+      await writeFile(join(SHOT_DIR, `chromium-${name}.png`), Buffer.from(data, "base64"));
+      return Buffer.from(data, "base64");
+    },
+    async configure(settings) {
+      const worker = await connectToWorker(port);
+      try {
+        await worker.eval(`chrome.storage.local.get("settings").then((r) => chrome.storage.local.set({ settings: { ...(r.settings ?? {}), ...${JSON.stringify(settings)} } })).then(() => "ok")`);
+      } finally {
+        worker.close();
+      }
+    },
+    close: () => browser.close(),
+  };
 }
 
 // ------------------------------------------------------------------ agent run
@@ -617,6 +708,22 @@ async function main() {
       expect(img.data.startsWith("iVBORw0KGgo"), "data is not PNG base64");
       return `${Math.round((img.data.length * 3) / 4 / 1024)} KiB PNG`;
     });
+
+    // -------- chat panel: marks on picked elements, image attachments
+    if (!argv.has("--skip-ui")) {
+      const ui = await chromiumUiEnv({ port, page, tabId, bridge });
+      try {
+        await runUiChecks(ui);
+      } finally {
+        ui.close();
+        await check("ui end. the fixture page is as it was", async () => {
+          await resetExtensionStorage(port);
+          await reloadPage(page);
+          await expectState(page, "baseline", (s) => shelfVisible(s) && allVisible(s));
+          return "reloaded, nothing saved";
+        });
+      }
+    }
 
     // -------- real agent runs
     if (argv.has("--skip-agent")) {
