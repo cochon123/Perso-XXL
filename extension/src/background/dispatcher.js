@@ -17,7 +17,7 @@ import { TabError, createTabMessenger, isWebUrl } from "./tab-messaging.js";
 
 const ACTIVATE_DELAY_MS = 250;
 
-export function createDispatcher({ browser, store, delay = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function createDispatcher({ browser, store, scripts, delay = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const { tabs, windows } = browser;
   const messenger = createTabMessenger(browser);
 
@@ -56,7 +56,20 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
   /** The saved modification `id`, or null when it does not exist or (when locked) is for another site. */
   async function visibleModification(id, lock) {
     const mod = await store.get(id);
-    return mod && (!lock || hostMatches(mod.scope.host, await lockedHost(lock))) ? mod : null;
+    if (!mod || !lock) return mod;
+    const url = new URL((await resolveTab(lock.tabId)).url);
+    return hostMatches(mod.scope.host, url.hostname) && (!mod.scope.origin || mod.scope.origin === url.origin) ? mod : null;
+  }
+
+  /**
+   * For a JavaScript change, "saved" and "applied in the browser" can differ: say which one this is. While the
+   * browser has not removed the script yet it may still start on the next load.
+   */
+  function withApplied(text, applied) {
+    // "Stopped" is only said when the reconcile that ran with the change verified, from the registrations the browser
+    // reported afterwards, that nothing wrong is left. The stored status is never used as proof.
+    if (applied?.ok === true) return `${text} The browser has stopped it from starting on the next load.`;
+    return `${text} Saved, but the browser has not applied it yet, so the script may still run on the next load. Perso XXL will retry; reload the page after.`;
   }
 
   const handlers = {
@@ -129,24 +142,42 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
       return textResult(lines.join("\n"));
     },
 
+    async save_javascript({ tabId, id, title, description, javascript }, _lock, signal) {
+      if (!scripts) return errorResult("JavaScript is unavailable.");
+      try {
+        const tab = await resolveTab(tabId);
+        const mod = await scripts.save({ tab, id, title, description, javascript, signal });
+        const warning = mod.applied?.ok === true
+          ? ""
+          : " The browser did not accept the update yet; Perso XXL will retry, so it may not run until then.";
+        return textResult(`Saved "${mod.title}" (id ${mod.id}) for ${mod.scope.origin}. Reload the page to run it.${warning}`);
+      } catch (error) {
+        return errorResult(error.message);
+      }
+    },
+
     async list_modifications({ host }, lock) {
       const wanted = lock ? await lockedHost(lock) : typeof host === "string" && host ? host : undefined;
-      const mods = await store.list({ host: wanted });
+      const site = lock ? new URL((await resolveTab(lock.tabId)).url).origin : null;
+      const mods = (await store.list({ host: wanted })).filter((mod) => !site || !mod.scope.origin || mod.scope.origin === site);
       return textResult(mods.length ? JSON.stringify(mods, null, 2) : "No saved modifications.");
     },
 
     async set_modification_enabled({ id, enabled }, lock) {
-      if (!(await visibleModification(id, lock))) return errorResult(`No saved modification has id "${id}".`);
+      const existing = await visibleModification(id, lock);
+      if (!existing) return errorResult(`No saved modification has id "${id}".`);
+      if (enabled && existing.javascript) return errorResult("Turn on JavaScript changes from the Perso XXL panel or settings.");
       const mod = await store.setEnabled(id, enabled);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
-      return textResult(`"${mod.title}" is now ${mod.enabled ? "on" : "off"}.`);
+      const state = `"${mod.title}" is now ${mod.enabled ? "on" : "off"}.`;
+      return textResult(mod.javascript ? withApplied(state, mod.applied) : state);
     },
 
     async delete_modification({ id }, lock) {
       if (!(await visibleModification(id, lock))) return errorResult(`No saved modification has id "${id}".`);
       const mod = await store.remove(id);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
-      return textResult(`Deleted "${mod.title}".`);
+      return textResult(mod.javascript ? withApplied(`Deleted "${mod.title}".`, mod.applied) : `Deleted "${mod.title}".`);
     },
   };
 
@@ -167,7 +198,7 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
     return result;
   }
 
-  async function run(name, args, { lock } = {}) {
+  async function run(name, args, { lock, signal } = {}) {
     const tool = TOOLS_BY_NAME[name];
     if (!tool) return errorResult(`Unknown tool "${name}". Available tools: ${TOOL_NAMES.join(", ")}.`);
     let input = args && typeof args === "object" ? args : {};
@@ -178,7 +209,7 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
         }
         input = { ...input, tabId: lock.tabId };
       }
-      return tool.runsIn === "content" ? await callContent(name, input) : await handlers[name](input, lock);
+      return tool.runsIn === "content" ? await callContent(name, input) : await handlers[name](input, lock, signal);
     } catch (error) {
       return errorResult(error instanceof TabError ? error.message : `Perso XXL hit an unexpected error: ${error?.message ?? error}`);
     }

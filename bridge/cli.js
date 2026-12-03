@@ -95,7 +95,7 @@ async function mcp(args) {
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  await serveMcp({ callTool: (name, toolArgs) => router.call(name, toolArgs) });
+  await serveMcp({ callTool: (name, toolArgs, options) => router.call(name, toolArgs, options) });
   router.close();
 }
 

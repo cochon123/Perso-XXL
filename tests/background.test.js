@@ -440,7 +440,7 @@ describe("runOpenAiAgent", () => {
     expect(url).toBe("https://api.example.com/v1/chat/completions");
     expect(init.headers.Authorization).toBe("Bearer secret");
     const body = JSON.parse(init.body);
-    expect(body.tools).toHaveLength(11);
+    expect(body.tools).toHaveLength(12);
     expect(body.messages[0].role).toBe("system");
 
     const second = JSON.parse(fetchFn.mock.calls[1][1].body).messages;
@@ -698,10 +698,10 @@ describe("native client", () => {
     });
     return { client, runtime, ports, area, dispatcher, timers };
   };
-  const connected = async (agents = ["claude"], options) => {
+  const connected = async (agents = ["claude"], options, features) => {
     const t = setup(options);
     await t.client.connect();
-    t.ports[0].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: "9", agents });
+    t.ports[0].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: "9", agents, ...(features && { features }) });
     return t;
   };
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -734,6 +734,45 @@ describe("native client", () => {
     expect(dispatcher.run).toHaveBeenNthCalledWith(1, "list_tabs", {});
     expect(dispatcher.run).toHaveBeenNthCalledWith(2, "read_page", { a: 1 }, { lock: { tabId: 12 } });
     expect(ports[0].sent.filter((m) => m.type === MSG.RESULT).map((m) => m.id)).toEqual(["1", "2"]);
+  });
+
+  it("refuses to open a script approval over a helper that cannot forward cancellation", async () => {
+    const { ports, dispatcher } = await connected(["claude"], undefined, ["images"]);
+    ports[0].receive({ type: MSG.CALL, id: "7", tool: "save_javascript", args: {} });
+    await tick();
+    expect(dispatcher.run).not.toHaveBeenCalled();
+    const reply = ports[0].sent.find((m) => m.type === MSG.RESULT && m.id === "7");
+    expect(reply.result.isError).toBe(true);
+    expect(reply.result.content[0].text).toMatch(/out of date.*setup/s);
+  });
+
+  it("aborts a pending save_javascript call when the helper cancels it", async () => {
+    const { ports, dispatcher } = await connected(["claude"], undefined, ["cancel"]);
+    let signal;
+    dispatcher.run.mockImplementation((_tool, _args, options) => {
+      signal = options.signal;
+      return new Promise(() => {});
+    });
+    ports[0].receive({ type: MSG.CALL, id: "7", tool: "save_javascript", args: {} });
+    await tick();
+    expect(signal.aborted).toBe(false);
+    ports[0].receive({ type: MSG.CANCEL_CALL, id: "other" });
+    expect(signal.aborted).toBe(false);
+    ports[0].receive({ type: MSG.CANCEL_CALL, id: "7" });
+    expect(signal.aborted).toBe(true);
+  });
+
+  it("hands the cancel signal from the dispatcher to the script approval", async () => {
+    const save = vi.fn(async () => ({ id: "mod_1", title: "T", scope: { origin: "https://example.test" } }));
+    const dispatcher = createDispatcher({
+      browser: { tabs: { get: async (id) => ({ id, url: "https://example.test/" }) }, windows: {} },
+      store: {},
+      scripts: { save },
+      delay: async () => {},
+    });
+    const controller = new AbortController();
+    await dispatcher.run("save_javascript", { tabId: 3, title: "T", description: "D", javascript: "1;" }, { signal: controller.signal });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal, id: undefined }));
   });
 
   it("reports a missing host (Chrome and Firefox wording) and retries with growing delays", async () => {

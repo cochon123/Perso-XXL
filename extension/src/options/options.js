@@ -7,6 +7,7 @@ import {
 import { RPC } from "../common/messages.js";
 import { requestDataConsent } from "../common/data-consent.js";
 import { API_PROVIDERS, LOCAL_PROVIDERS, isLocalProvider, testProvider } from "../common/providers.js";
+import { BANNER_WARNING, ROW_WARNING, createUnverified } from "../common/script-pending.js";
 import { createStoreClient } from "../common/storage.js";
 
 const store = createStoreClient();
@@ -181,30 +182,123 @@ async function runTest() {
   list.replaceChildren(...outcome.models.map((m) => el("option", { value: m })));
 }
 
+// ---- JavaScript permissions ---------------------------------------------------------------------
+
+function wireJavaScriptSettings() {
+  const toggle = $("#javascript-enabled");
+  const status = $("#javascript-status");
+  const sites = $("#javascript-sites");
+  const firefox = Boolean(globalThis.browser?.runtime?.getBrowserInfo);
+  const help = firefox
+    ? "Allow the browser’s user scripts permission to run JavaScript."
+    : "Open your browser’s Extensions page, choose Perso XXL → Details, and turn on Allow user scripts. Requires Chrome or Chromium 135 or newer.";
+
+  async function send(action, values = {}) {
+    const reply = await chrome.runtime.sendMessage({ type: RPC.SCRIPT_SETTINGS, action, ...values });
+    if (!reply || reply.error) throw new Error(reply?.error ?? "JavaScript settings did not respond.");
+    return reply.result;
+  }
+
+  async function update(action = "status", values) {
+    try {
+      const config = await send(action, values);
+      toggle.disabled = false;
+      toggle.checked = config.enabled;
+      status.textContent = config.enabled && !config.available ? help : "";
+      if (config.sync?.pending) {
+        status.textContent = "Your change is saved, but the browser has not applied it yet, so a script you turned off or deleted may still run on the next load. Perso XXL will retry; reload the page after.";
+      }
+      sites.replaceChildren(...Object.entries(config.sites).sort(([a], [b]) => a.localeCompare(b)).map(([origin, choice]) =>
+        el(
+          "li", { class: "row" },
+          el("span", {}, `${origin} · ${choice === "always" ? "Always allow requests" : "Decline future requests"}`),
+          el("button", { type: "button", onClick: () => update("forget", { origin }) }, "Ask again"),
+        ),
+      ));
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  toggle.addEventListener("change", async () => {
+    try {
+      if (toggle.checked && firefox && !(await chrome.permissions.request({ permissions: ["userScripts"] }))) {
+        toggle.checked = false;
+        status.textContent = help;
+        return;
+      }
+      await update("enable", { enabled: toggle.checked });
+    } catch (error) {
+      toggle.checked = false;
+      status.textContent = error.message;
+    }
+  });
+  window.addEventListener("focus", () => update("retry"));
+  // The background reports whether the browser applied the changes; follow it live.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.javascriptSync) update();
+  });
+  update();
+}
+
 // ---- "Your changes" ----------------------------------------------------------------------------
 
 function groupBySite(mods) {
   const sites = new Map();
-  for (const mod of mods) sites.set(mod.scope.host, [...(sites.get(mod.scope.host) ?? []), mod]);
+  for (const mod of mods) {
+    const site = mod.scope.origin ?? mod.scope.host;
+    sites.set(site, [...(sites.get(site) ?? []), mod]);
+  }
   return [...sites].sort(([a], [b]) => a.localeCompare(b));
 }
 
+const unverified = createUnverified();
+let shownMods = [];
+
+function showMods(mods) {
+  shownMods = mods;
+  renderMods(mods);
+}
+
+/** The banner at the top follows `javascriptSync.pending`; when nothing is pending any more the row warnings go too. */
+function watchScriptBanner() {
+  const banner = $("#script-banner");
+  const show = (state) => {
+    banner.hidden = !state?.pending;
+    banner.textContent = state?.pending ? BANNER_WARNING : "";
+    if (!state?.pending && unverified.clear()) renderMods(shownMods);
+  };
+  chrome.storage.local.get("javascriptSync").then((stored) => show(stored.javascriptSync), () => {});
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.javascriptSync) show(changes.javascriptSync.newValue);
+  });
+}
+
 function modRow(mod) {
-  const details = el("pre", { hidden: true }, JSON.stringify({ scope: mod.scope, css: mod.css, rules: mod.rules }, null, 2));
+  const details = el("pre", { hidden: true }, mod.javascript ?? JSON.stringify({ scope: mod.scope, css: mod.css, rules: mod.rules }, null, 2));
   const switchBtn = el("button", {
     type: "button",
     class: "switch",
     role: "switch",
     "aria-checked": String(mod.enabled),
     "aria-label": `${mod.title}: ${mod.enabled ? "on" : "off"}`,
-    onClick: () => store.setEnabled(mod.id, !mod.enabled),
+    onClick: async () => {
+      const turningOff = mod.enabled;
+      const updated = await store.setEnabled(mod.id, !mod.enabled);
+      if (turningOff && updated && unverified.note(mod, updated.applied)) renderMods(shownMods);
+    },
   });
   const viewBtn = el("button", { type: "button", onClick: () => {
     details.hidden = !details.hidden;
     viewBtn.textContent = details.hidden ? "View" : "Hide";
   } }, "View");
   const deleteBtn = el("button", { type: "button", onClick: () => {
-    if (deleteBtn.classList.contains("danger")) return store.remove(mod.id);
+    if (deleteBtn.classList.contains("danger")) {
+      return store.remove(mod.id).then((removed) => {
+        // null: another delete of the same change already went through (and reported its own verdict).
+        if (removed && unverified.note(mod, removed.applied, { deleted: true })) renderMods(shownMods);
+      });
+    }
     deleteBtn.classList.add("danger");
     deleteBtn.textContent = "Really delete?";
     setTimeout(() => {
@@ -216,21 +310,29 @@ function modRow(mod) {
     "div",
     { class: `mod${mod.enabled ? "" : " off"}` },
     switchBtn,
-    el("div", { class: "mod-text" }, el("strong", {}, mod.title), mod.request ? el("span", { class: "mod-request" }, mod.request) : null),
+    el("div", { class: "mod-text" }, el("strong", {}, mod.title), mod.javascript ? el("span", { class: "pill", title: "Starts on the next page load. Turning it off or deleting it does not stop a copy already running until you reload." }, "JavaScript") : null, mod.request ? el("span", { class: "mod-request" }, mod.request) : null),
     viewBtn,
     deleteBtn,
     details,
+    unverified.warns(mod.id) ? el("p", { class: "mod-warning", role: "status" }, ROW_WARNING) : null,
   );
+}
+
+/** A deleted JavaScript change the browser has not verified gone stays visible, with its warning. */
+function removedRow(mod) {
+  return el("div", { class: "mod off" }, el("div", { class: "mod-text" }, el("strong", {}, mod.title), el("span", { class: "pill" }, "Deleted"), el("p", { class: "mod-warning", role: "status" }, ROW_WARNING)));
 }
 
 function renderMods(mods) {
   const container = $("#mods");
+  const removed = unverified.deleted().filter((gone) => !mods.some((mod) => mod.id === gone.id)).map(removedRow);
   if (!mods.length) {
-    container.replaceChildren(el("p", { class: "hint" }, "Nothing yet. Open a website, click the Perso XXL button, and ask for a change."));
+    container.replaceChildren(...removed, ...(removed.length ? [] : [el("p", { class: "hint" }, "Nothing yet. Open a website, click the Perso XXL button, and ask for a change.")]));
     return;
   }
   const open = new Set([...container.querySelectorAll("details.site[open]")].map((d) => d.dataset.host));
   container.replaceChildren(
+    ...removed,
     ...groupBySite(mods).map(([host, list]) =>
       el(
         "details",
@@ -287,8 +389,9 @@ async function init() {
 
   settings = await store.getSettings();
   renderSettings();
-  renderMods(await store.list());
-  store.watch(renderMods);
+  showMods(await store.list());
+  store.watch(showMods);
+  watchScriptBanner();
 
   initPermission();
   refreshHelper(true);
@@ -297,3 +400,5 @@ async function init() {
 }
 
 init();
+
+wireJavaScriptSettings();

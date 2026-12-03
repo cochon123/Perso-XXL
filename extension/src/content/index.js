@@ -6,6 +6,7 @@ import { errorResult, textResult, untrusted } from "../../../shared/tools.js";
 import { RPC } from "../common/messages.js";
 import { createStoreClient, formatErrors } from "../common/storage.js";
 import { createEngine } from "./engine.js";
+import { nudgeIfPending } from "./script-retry.js";
 import { createPanelHost } from "./panel-host.js";
 import { describeReport } from "./report-text.js";
 import { describeElement, findElements, readPage } from "./snapshot.js";
@@ -25,6 +26,8 @@ function start() {
     document.readyState === "loading"
       ? new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }))
       : Promise.resolve();
+
+  nudgeIfPending({ storage: chrome.storage.local, send: () => chrome.runtime.sendMessage({ type: RPC.PAGE_LOADED }) });
 
   const hostname = location.hostname;
   store.list({ host: hostname }).then((mods) => engine.setModifications(mods));
@@ -57,6 +60,7 @@ function start() {
     },
 
     preview_modification: ({ modification }) => {
+      if (modification?.javascript != null) return errorResult("JavaScript needs site approval before it can run.");
       const checked = validateModification(modification ?? {});
       if (!checked.ok) return errorResult(`Invalid modification: ${formatErrors(checked.errors)}`);
       if (!scopeMatches(checked.value.scope, location.href)) {

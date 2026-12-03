@@ -4,12 +4,14 @@
 import { AGENT_PORT, RPC } from "../common/messages.js";
 import { sanitizeImages } from "../../../shared/images.js";
 import { isConfigured } from "../common/providers.js";
+import { createQueue } from "../common/script-intent.js";
 import { createStore } from "../common/storage.js";
 import { createAgentRunner } from "./agent-runner.js";
 import { createDispatcher } from "./dispatcher.js";
 import { createHistory } from "./history.js";
 import { createNativeClient } from "./native-client.js";
 import { PANEL_PAGE, createPanelRelay } from "./panel-relay.js";
+import { createSiteScripts } from "./site-scripts.js";
 import { listenForStoreWrites } from "./store-writes.js";
 import { createTabMessenger, isWebUrl } from "./tab-messaging.js";
 
@@ -20,8 +22,13 @@ const RECONNECT_PERIOD_MINUTES = 0.5;
 const CONNECT_WAIT_MS = 1500;
 
 const manifest = chrome.runtime.getManifest();
-const store = createStore();
-const dispatcher = createDispatcher({ browser: chrome, store });
+// Browser-registered user scripts follow storage. One queue serializes every change to them and every reconcile;
+// the store and the scripts subsystem share it (see common/script-intent.js).
+const queue = createQueue();
+let scripts;
+const store = createStore({ queue, afterWrite: () => scripts.reconcileHeld() });
+scripts = createSiteScripts({ browser: globalThis.browser ?? chrome, store, queue });
+const dispatcher = createDispatcher({ browser: chrome, store, scripts });
 const messenger = createTabMessenger(chrome);
 const panelRelay = createPanelRelay({ tabs: chrome.tabs, panelUrl: chrome.runtime.getURL(PANEL_PAGE) });
 const history = createHistory();
@@ -57,15 +64,27 @@ chrome.commands.onCommand.addListener(async (command) => {
   if (tab) togglePanel(tab);
 });
 
+// Registered user scripts live in the browser: check them against storage whenever the background starts.
+const reconcileScripts = () => scripts.sync();
+// While an earlier update of the browser's user scripts is pending, look again on the 30 s alarm, on permission changes
+// and when a page load reports it (the content script only does while the pending flag is set). There are no tab
+// listeners: they would wake the background on every tab change for users who never use JavaScript.
+const retryScripts = () => scripts.retry().catch(() => {});
+
 chrome.runtime.onInstalled.addListener(({ reason }) => {
+  reconcileScripts();
   if (reason === "install") chrome.runtime.openOptionsPage();
 });
+chrome.runtime.onStartup.addListener(reconcileScripts);
 
 chrome.alarms.get(RECONNECT_ALARM).then((alarm) => {
   if (!alarm) chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: RECONNECT_PERIOD_MINUTES });
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === RECONNECT_ALARM) helper.ensureConnected();
+  if (alarm.name === RECONNECT_ALARM) {
+    helper.ensureConnected();
+    retryScripts();
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => history.clear(tabId));
@@ -86,6 +105,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ...helperStatus(),
         }),
       );
+      return true;
+    case RPC.PAGE_LOADED:
+      if (sender.id === chrome.runtime.id && sender.tab) retryScripts();
+      return false;
+    case RPC.SCRIPT_SETTINGS:
+    case RPC.SCRIPT_APPROVAL:
+      Promise.resolve().then(() =>
+        message.type === RPC.SCRIPT_SETTINGS ? scripts.settingsMessage(message, sender) : scripts.approvalMessage(message, sender),
+      ).then((result) => sendResponse({ result }), (error) => sendResponse({ error: error.message }));
       return true;
     case RPC.HELPER_RECONNECT:
       reconnectBriefly().then(() => sendResponse(helperStatus()));
@@ -130,4 +158,5 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+reconcileScripts();
 helper.connect();

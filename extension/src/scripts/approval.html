@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Approve JavaScript · Perso XXL</title>
+  <link rel="stylesheet" href="../options/options.css">
+</head>
+<body>
+  <main>
+    <section class="card">
+      <h1>Allow this JavaScript change?</h1>
+      <p><strong id="site"></strong></p>
+      <p id="behavior"></p>
+      <p id="description"></p>
+      <p class="hint">This script can read and change the page while you’re signed in. Only approve a change you asked for.</p>
+      <details>
+        <summary>Show code</summary>
+        <pre id="source"></pre>
+      </details>
+      <div class="row" id="decisions" hidden>
+        <button type="button" data-decision="once" class="primary">Allow this script</button>
+        <button type="button" data-decision="always">Always allow on this site</button>
+        <button type="button" data-decision="deny">Don’t allow</button>
+        <button type="button" data-decision="never">Decline future requests on this site</button>
+      </div>
+      <p id="approval-status" class="hint" role="status"></p>
+    </section>
+  </main>
+  <script src="approval.js"></script>
+</body>
+</html>

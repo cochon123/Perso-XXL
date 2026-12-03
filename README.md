@@ -20,11 +20,11 @@ Your changes are saved per site, come back every visit, and can be turned off in
 ## Install (2 minutes)
 
 **Chrome, Edge, Brave, Arc**
-1. Download `perso-xxl-chrome-*.zip` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0) and unzip it.
+1. Download `perso-xxl-chrome-*.zip` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.2.0) and unzip it.
 2. Open `chrome://extensions`, switch on **Developer mode** (top right), click **Load unpacked**, pick the unzipped folder.
 
 **Firefox**
-- Install `perso-xxl-firefox-*.xpi` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0) when it's there (signed builds).
+- Install `perso-xxl-firefox-*.xpi` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.2.0) when it's there (signed builds).
   Otherwise: `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → pick `manifest.json` from the unzipped Firefox zip (lasts until Firefox restarts).
 - Then open the Perso XXL settings and click **Allow Perso XXL on all websites** (Firefox asks for this separately).
 
@@ -88,6 +88,16 @@ In the extension settings, choose what does the thinking:
 
 Every change shows up in the panel under **This page** with an on/off switch and a delete button.
 The settings page lists everything, per site, with export/import.
+
+### JavaScript changes
+
+To allow behavior changes like setting playback speed, open Perso XXL settings and turn on **Allow JavaScript requests**. Firefox and Zen ask for the optional browser permission. Chromium 135 or newer also requires the browser’s user scripts setting. On Chrome 138 and newer, open **Extensions → Perso XXL → Details → Allow user scripts**. On Chromium 135–137, enable Developer mode.
+
+When an agent proposes JavaScript, the browser opens a window with the exact site, the proposed behavior, and the source code. You can approve the current script, approve future requests for that site, decline this request, or decline future requests. Use **Ask again** in settings to clear a saved decision. Approving a script allows that version to run on later visits to the same origin.
+
+JavaScript changes are registered with the browser and start on the next load of the page. Saving, disabling, or deleting one takes effect then: a script already running on an open page keeps running until you reload it. The panel and settings mark these changes with a JavaScript label. Imported scripts require a fresh proposal and approval.
+
+Scripts run apart from the extension and the site’s JavaScript. The browser’s content security policy and the script runner restrict common direct network APIs. Scripts still share the page’s DOM and can cause the page to make requests.
 
 ## Is this safe?
 

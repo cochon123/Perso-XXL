@@ -16,6 +16,8 @@
       </div>
     </header>
 
+    <p id="script-banner" class="banner" role="status" hidden></p>
+
     <section id="permission" class="banner" hidden>
       <div>
         <strong>One more step</strong>
@@ -83,6 +85,16 @@
         <p>In a terminal (needs Node.js 20 or newer)</p>
         <div class="command"><code id="setup-command"></code><button type="button" data-copy="#setup-command">Copy</button></div>
         <p class="hint">Any program running as you on this computer can use Perso XXL through the helper, the same as it can read your files. Nothing listens on the network.</p>
+      </details>
+    </section>
+
+    <section class="card" aria-labelledby="scripts-title">
+      <details>
+        <summary id="scripts-title">JavaScript</summary>
+        <p>Allow agents to propose behavior changes that need JavaScript. You decide which scripts can run. Scripts start on the next page load; turning one off or deleting it stops it from starting again, but a copy already running on an open page keeps running until you reload that page.</p>
+        <label class="row"><input id="javascript-enabled" type="checkbox" disabled> Allow JavaScript requests</label>
+        <p id="javascript-status" class="hint" role="status"></p>
+        <ul id="javascript-sites"></ul>
       </details>
     </section>
 

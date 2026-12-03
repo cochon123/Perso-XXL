@@ -8,6 +8,7 @@ import { posix, win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { defaultContext, endpointFor, pipeName, runDir, tokenFile } from "./paths.js";
 import { checkPrivateDir, ipcProof, isNonce, nonce, readOrCreateToken, tokensMatch } from "./token.js";
+import { FEATURES } from "../shared/protocol.js";
 
 /** Creates the run dir (0700) and checks nobody else owns or can write to it. Throws when it is not private. */
 export function ensureRunDir(ctx = defaultContext()) {
@@ -124,7 +125,7 @@ export const isStaleError = (err) => err?.code === "ECONNREFUSED" || err?.code =
  * Connects to a host and authenticates. Resolves with `{ socket, welcome }`. Rejects with an error that has
  * `.stale = true` when nothing listens at the endpoint (the caller may remove the leftover file).
  */
-export function connectToHost(endpoint, { token, role = "mcp", lockTabId = null, timeoutMs = 3000, onMessage = () => {}, onClose = () => {} }) {
+export function connectToHost(endpoint, { token, role = "mcp", lockTabId = null, features = [FEATURES.CANCEL], timeoutMs = 3000, onMessage = () => {}, onClose = () => {} }) {
   return new Promise((resolve, reject) => {
     const socket = connect(endpoint.path);
     const clientNonce = nonce();
@@ -161,7 +162,8 @@ export function connectToHost(endpoint, { token, role = "mcp", lockTabId = null,
         clearTimeout(timer);
         resolve({ socket, welcome: message });
       });
-      sendJson(socket, { type: "challenge", nonce: clientNonce, role, lockTabId });
+      // `features` tells the host this client forwards cancellation (older clients send none).
+      sendJson(socket, { type: "challenge", nonce: clientNonce, role, lockTabId, features });
     });
   });
 }

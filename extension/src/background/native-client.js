@@ -1,7 +1,7 @@
 // The extension's link to the local helper: a native messaging port (see docs/ARCHITECTURE.md).
 // The browser starts the helper (`perso-xxl host`) when we connect and stops it when the port closes.
 
-import { FEATURES, HOST_NAME, MSG, PROTOCOL_VERSION } from "../../../shared/protocol.js";
+import { FEATURES, HOST_NAME, MSG, PROTOCOL_VERSION, UPDATE_HELPER_HELP } from "../../../shared/protocol.js";
 
 const INSTALL_ID_KEY = "installId";
 const HELLO_TIMEOUT_MS = 3500;
@@ -40,6 +40,7 @@ export function createNativeClient({
   /** agent run id -> onEvent */
   const runs = new Map();
   const waiters = new Set();
+  const scriptCalls = new Map();
 
   const installId = () =>
     (installIdPromise ??= (async () => {
@@ -99,13 +100,29 @@ export function createNativeClient({
       case MSG.CALL: {
         // The helper confines calls from a tab-locked agent run to that tab; the dispatcher enforces it.
         const options = Number.isInteger(message.lockTabId) ? [{ lock: { tabId: message.lockTabId } }] : [];
+        if (message.tool === "save_javascript") {
+          // Over a helper that cannot forward cancellation, an approval could not be closed when the agent gives up.
+          if (!info.features.includes(FEATURES.CANCEL)) {
+            post({ type: MSG.RESULT, id: message.id, result: { isError: true, content: [{ type: "text", text: UPDATE_HELPER_HELP }] } });
+            break;
+          }
+          const controller = new AbortController();
+          scriptCalls.set(message.id, controller);
+          options[0] = { ...options[0], signal: controller.signal };
+        }
         dispatcher
           .run(message.tool, message.args, ...options)
           .then((result) => {
-            if (current === port) post({ type: MSG.RESULT, id: message.id, result });
+            if (current !== port) return;
+            scriptCalls.delete(message.id);
+            post({ type: MSG.RESULT, id: message.id, result });
           });
         break;
       }
+      case MSG.CANCEL_CALL:
+        scriptCalls.get(message.id)?.abort();
+        scriptCalls.delete(message.id);
+        break;
       case MSG.AGENT_EVENT: {
         const onEvent = runs.get(message.id);
         if (!onEvent) break;
@@ -121,6 +138,8 @@ export function createNativeClient({
     clearTimer(helloTimer);
     helloTimer = null;
     info = EMPTY_INFO;
+    for (const controller of scriptCalls.values()) controller.abort();
+    scriptCalls.clear();
     endRuns("The Perso XXL helper on your computer stopped.");
   }
 

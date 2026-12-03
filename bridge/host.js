@@ -14,11 +14,13 @@ import {
   BRIDGE_FEATURES,
   CALL_TIMEOUT_MS,
   CHROME_EXTENSION_IDS,
+  FEATURES,
   FIREFOX_EXTENSION_ID,
   MAX_FROM_EXTENSION_BYTES,
   MAX_TO_EXTENSION_BYTES,
   MSG,
   PROTOCOL_VERSION,
+  UPDATE_AGENT_HELP,
 } from "../shared/protocol.js";
 
 const TRUNCATED_NOTE = "\n[…truncated: too long for the browser]";
@@ -171,7 +173,7 @@ export class NativeHost extends EventEmitter {
 
   #onClient(socket) {
     if (this.clients.size >= 64) return socket.destroy();
-    const client = { socket, authenticated: false, role: "mcp", lockTabId: null, expected: null };
+    const client = { socket, authenticated: false, role: "mcp", lockTabId: null, expected: null, features: [] };
     this.clients.add(client);
     const timer = setTimeout(() => socket.destroy(), this.authTimeoutMs);
     timer.unref();
@@ -183,11 +185,13 @@ export class NativeHost extends EventEmitter {
         if (call.client !== client) continue;
         clearTimeout(call.timer);
         this.pending.delete(id);
+        if (call.tool === "save_javascript") this.#sendExt({ type: MSG.CANCEL_CALL, id });
       }
     });
     onJsonLines(socket, (message) => {
       if (!client.authenticated) return this.#authenticate(client, message, timer);
       if (message.type === MSG.CALL && client.role === "mcp") this.#clientCall(client, message);
+      if (message.type === MSG.CANCEL_CALL && client.role === "mcp") this.#clientCancel(client, message);
       if (message.type === "shutdown" && client.role === "uninstall") {
         this.listener?.close();
         this.listener = null;
@@ -204,6 +208,7 @@ export class NativeHost extends EventEmitter {
       const hostNonce = nonce();
       client.role = message.role;
       client.lockTabId = message.lockTabId;
+      client.features = Array.isArray(message.features) ? message.features : [];
       client.expected = ipcProof(this.token, "client", message.nonce, hostNonce, client.role, client.lockTabId);
       sendJson(client.socket, {
         type: "challenge",
@@ -222,6 +227,7 @@ export class NativeHost extends EventEmitter {
     client.expected = null;
     sendJson(client.socket, {
       type: MSG.WELCOME,
+      features: BRIDGE_FEATURES,
       protocol: PROTOCOL_VERSION,
       hostVersion: BRIDGE_VERSION,
       pid: this.pid,
@@ -231,21 +237,34 @@ export class NativeHost extends EventEmitter {
     });
   }
 
+  /** The client gave up on call `message.id`: stop waiting and, for calls that can hold a prompt, tell the browser. */
+  #clientCancel(client, message) {
+    for (const [hostId, call] of this.pending) {
+      if (call.client !== client || call.id !== message.id) continue;
+      clearTimeout(call.timer);
+      this.pending.delete(hostId);
+      if (call.tool === "save_javascript") this.#sendExt({ type: MSG.CANCEL_CALL, id: hostId });
+    }
+  }
+
   #clientCall(client, message) {
     const { id, tool, args } = message;
     const reply = (result) => sendJson(client.socket, { type: MSG.RESULT, id, result });
     const fail = (text) => reply({ isError: true, content: [{ type: "text", text }] });
     if (typeof id !== "string" || typeof tool !== "string") return;
     if (!this.ext) return fail("The browser extension has not connected yet.");
+    // An MCP server from before cancellation existed would never tell us the agent gave up on an open approval.
+    if (tool === "save_javascript" && !client.features.includes(FEATURES.CANCEL)) return fail(UPDATE_AGENT_HELP);
     const hostId = String(this.nextCallId++);
     const call = { type: MSG.CALL, id: hostId, tool, args: args ?? {}, ...(client.lockTabId !== null && { lockTabId: client.lockTabId }) };
     const timer = setTimeout(() => {
       this.pending.delete(hostId);
+      if (tool === "save_javascript") this.#sendExt({ type: MSG.CANCEL_CALL, id: hostId });
       fail(`The browser did not answer ${tool} within ${this.callTimeoutMs / 1000}s.`);
     }, this.callTimeoutMs);
     timer.unref();
     // Registered before sending: the answer may arrive before `#sendExt` returns.
-    this.pending.set(hostId, { client, id, timer });
+    this.pending.set(hostId, { client, id, timer, tool });
     if (!this.#sendExt(call, () => null)) {
       clearTimeout(timer);
       this.pending.delete(hostId);

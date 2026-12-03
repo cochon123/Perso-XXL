@@ -141,7 +141,7 @@ export function createAgentRunner({ store, history, dispatcher, helper, fetchFn 
           context: `The user is chatting from the Perso XXL panel on tab ${tab.id} (${host}). Page tools act on that tab by default.`,
           tabId: tab.id,
           // Page text can carry prompt injection: this chat may only ever touch the tab it was opened on.
-          callTool: (name, args) => dispatcher.run(name, args, { lock: { tabId: tab.id } }),
+          callTool: (name, args) => dispatcher.run(name, args, { lock: { tabId: tab.id }, ...(name === "save_javascript" && { signal }) }),
           emit,
           fetchFn,
           signal,
