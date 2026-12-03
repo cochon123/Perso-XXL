@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Cdp, sleep, waitFor } from "./cdp.mjs";
+import { assertIsolated, isolatedEnv, onCleanup, removeTree, stopChild } from "./isolation.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = join(HERE, "..", "..", "..");
@@ -16,19 +17,28 @@ const SOURCE_CLI = join(ROOT, "bridge", "cli.js");
 export const EXT_DIR = join(ROOT, "dist", "chrome");
 export const DEMO_HOST = "lumeo.test";
 
-/** Static server for scripts/video/demo/*. */
+/** The only files the demo server serves. Everything else, including `..` tricks, is a 404. */
+const ROUTES = { "/": "lumeo.html", "/lumeo.html": "lumeo.html" };
+
+/** Static server for the demo page, bound to 127.0.0.1, serving an explicit allowlist of routes. */
 export async function startDemoServer(dir = join(HERE, "..", "demo")) {
   const server = createServer(async (req, res) => {
-    const path = req.url.split("?")[0];
-    const name = path === "/" ? "lumeo.html" : path.slice(1);
+    const notFound = () => (res.writeHead(404, { "content-type": "text/plain" }), res.end("not found"));
+    if (req.method !== "GET" && req.method !== "HEAD") return notFound();
+    let path;
+    try {
+      path = new URL(req.url, "http://localhost").pathname; // normalises dot segments and decodes nothing else
+    } catch {
+      return notFound();
+    }
+    const name = Object.hasOwn(ROUTES, path) ? ROUTES[path] : null;
+    if (!name || req.url.includes("..") || /%2e|%2f|%5c/i.test(req.url)) return notFound();
     try {
       const body = await readFile(join(dir, name));
-      const type = name.endsWith(".html") ? "text/html; charset=utf-8" : name.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream";
-      res.writeHead(200, { "content-type": type, "cache-control": "no-store" });
-      res.end(body);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(req.method === "HEAD" ? undefined : body);
     } catch {
-      res.writeHead(404);
-      res.end();
+      notFound();
     }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -39,7 +49,8 @@ export async function startDemoServer(dir = join(HERE, "..", "demo")) {
 export async function createSession({ build = false } = {}) {
   if (build || !existsSync(join(EXT_DIR, "manifest.json"))) execFileSync("npm", ["run", "bundle"], { cwd: ROOT, stdio: "pipe" });
   const root = await mkdtemp(join(tmpdir(), "pxxl-video-"));
-  const home = join(root, "home");
+  const env0 = isolatedEnv(root);
+  const home = env0.HOME;
   const profileDir = join(home, "chromium-profile");
   await mkdir(profileDir, { recursive: true });
   const dirs = {
@@ -48,16 +59,28 @@ export async function createSession({ build = false } = {}) {
     PERSO_XXL_RUN_DIR: join(root, "run"),
     PERSO_XXL_CHROME_USER_DATA_DIR: profileDir,
   };
+  let child = null;
+  let removed = false;
+  const removeRoot = async () => {
+    if (removed) return;
+    removed = true;
+    await stopChild(child);
+    await removeTree(root);
+    if (existsSync(root)) throw new Error(`temp directory ${root} could not be deleted (it may hold the API key in extension storage)`);
+  };
+  onCleanup(`session ${root}`, removeRoot);
+  assertIsolated(root, env0, [join(profileDir, "NativeMessagingHosts"), ...Object.values(dirs)]);
   await mkdir(join(root, "claude"), { recursive: true });
   await mkdir(join(root, "codex"), { recursive: true });
-  const setupEnv = { ...process.env, ...dirs, HOME: home, CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex") };
+  const setupEnv = { ...env0, ...dirs, CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex") };
+  if (process.env.PXXL_VIDEO_PRINT_ENV) console.log("setup env:", JSON.stringify(Object.fromEntries(Object.entries(setupEnv).filter(([k]) => /^(HOME|XDG_|CHROME_|PERSO_XXL_|CLAUDE_CONFIG_DIR|CODEX_HOME)/.test(k))), null, 1));
   const setupOut = execFileSync(process.execPath, [SOURCE_CLI, "setup", "--no-wait"], { cwd: tmpdir(), env: setupEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const installedCli = join(dirs.PERSO_XXL_INSTALL_DIR, "bridge", "cli.js");
-  const browserEnv = { ...process.env, ...dirs, PATH: "/usr/bin:/bin:" + dirname(process.execPath) + ":" + join(process.env.HOME, ".local/bin") };
+  const browserEnv = { ...env0, ...dirs, PATH: "/usr/bin:/bin:" + dirname(process.execPath) + ":" + join(process.env.HOME, ".local/bin") };
 
   const rmProfileLock = () => rm(join(profileDir, "DevToolsActivePort"), { force: true });
   await rmProfileLock();
-  const child = spawn(
+  child = spawn(
     CHROME,
     [
       "--headless=new",
@@ -79,10 +102,13 @@ export async function createSession({ build = false } = {}) {
     ],
     { stdio: ["ignore", "ignore", "pipe"], env: browserEnv },
   );
-  const port = await waitFor(async () => Number((await readFile(join(profileDir, "DevToolsActivePort"), "utf8")).split("\n")[0]), 30_000, 200);
+  const port = await waitFor(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Chromium exited early (${child.exitCode ?? child.signalCode})`);
+    return Number((await readFile(join(profileDir, "DevToolsActivePort"), "utf8")).split("\n")[0]);
+  }, 30_000, 200);
 
   const s = {
-    root, home, profileDir, dirs, installedCli, port, child, setupOut, mcpEnv: { ...process.env, ...dirs },
+    root, home, profileDir, dirs, installedCli, browserEnv, port, child, setupOut, mcpEnv: { ...env0, ...dirs },
     jsonList: async () => (await fetch(`http://127.0.0.1:${port}/json/list`)).json(),
     async browserCdp() {
       const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
@@ -113,19 +139,9 @@ export async function createSession({ build = false } = {}) {
       await cdp.send("Page.enable");
       return { cdp, targetId };
     },
-    async stop() {
-      if (child.exitCode === null) {
-        const exited = new Promise((r) => child.once("exit", r));
-        child.kill("SIGTERM");
-        const t = setTimeout(() => child.kill("SIGKILL"), 5000);
-        await exited;
-        clearTimeout(t);
-      }
-    },
-    async cleanup() {
-      await s.stop();
-      await rm(root, { recursive: true, force: true }).catch(() => {});
-    },
+    stop: () => stopChild(child),
+    /** Idempotent: stops Chromium and deletes the temp profile and home. Throws if the deletion failed. */
+    cleanup: removeRoot,
   };
   return s;
 }

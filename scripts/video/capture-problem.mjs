@@ -31,7 +31,15 @@ try {
   await human.scroll(330, 1500);
   await sleep(300);
   stage.mark("end");
+} catch (err) {
+  console.error("CAPTURE FAILED:", String(err.message ?? err));
+  process.exitCode = 1;
 } finally {
-  await stage.stopRec();
-  await stage.close();
+  await stage.stopRec().catch(() => {});
+  try {
+    await stage.close();
+  } catch (err) {
+    console.error("CLEANUP FAILED:", err.message);
+    process.exitCode = 1;
+  }
 }

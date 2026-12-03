@@ -203,6 +203,12 @@ badges(prob, probClip, FULL.content.x + FULL.content.w - 140, FULL.content.y + 1
 
 // agent piece: terminal replay of the real stream-json transcript
 const ev = JSON.parse((await import("node:fs")).readFileSync(join(agent.dir, "events.json"), "utf8"));
+const invalid = (why) => {
+  console.error(`INVALID TAKE (agent): ${why}. Run scripts/video/capture-agent.mjs again.`);
+  process.exit(1);
+};
+if (ev.valid === false) invalid("the saved run was marked invalid (claude failed or made no tool calls)");
+if (!ev.events.some((e) => e.event.type === "assistant" && e.event.message.content.some((c) => c.type === "tool_use"))) invalid("the transcript has no tool calls");
 const tOut = (ms) => ag.start + agentClip.toOut((ms - agent.idx.startedAt) / 1000);
 const shorten = (s, n) => (s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s);
 const stripPage = (s) => s.replace(/<\/?page_content[^>]*>/g, "").replace(/\s+/g, " ").trim();
@@ -242,6 +248,7 @@ for (const { t, event } of ev.events) {
 // "thinking" spinner between the Enter key and the first tool, and in the longer gaps after a result
 const sorted = [...blocks].sort((a, b) => a.t - b.t);
 const firstTool = sorted.find((b) => b.kind === "tool");
+if (!firstTool) invalid("no tool block could be built from the transcript");
 blocks.push({ kind: "think", t: enter, until: firstTool.t, text: "Thinking" });
 for (let i = 0; i < sorted.length - 1; i++) {
   const a = sorted[i], b = sorted[i + 1];

@@ -1,4 +1,6 @@
 // Minimal CDP client (Node built-in WebSocket), adapted from tests/e2e/run.mjs.
+import "./isolation.mjs"; // Node 22+ check (global WebSocket)
+
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function waitFor(fn, timeoutMs = 10_000, every = 200) {
@@ -26,6 +28,15 @@ export class Cdp {
       this.ws.onopen = resolve;
       this.ws.onerror = () => reject(new Error(`CDP connect failed: ${url}`));
     });
+    this.closed = false;
+    const failAll = (why) => {
+      this.closed = true;
+      for (const p of this.pending.values()) p.reject(new Error(`CDP connection closed (${why})`));
+      this.pending.clear();
+      for (const fns of this.waiters ?? []) fns(new Error(`CDP connection closed (${why})`));
+    };
+    this.waiters = new Set();
+    this.ws.onclose = () => failAll("socket closed");
     this.ws.onmessage = (ev) => {
       const m = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString());
       if (m.id && this.pending.has(m.id)) {
@@ -41,6 +52,7 @@ export class Cdp {
 
   async send(method, params = {}, sessionId) {
     await this.opened;
+    if (this.closed) throw new Error("CDP connection closed");
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -55,8 +67,10 @@ export class Cdp {
 
   waitEvent(method, timeoutMs = 15_000) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => (off(), reject(new Error(`no ${method} within ${timeoutMs} ms`))), timeoutMs);
-      const off = this.on(method, (params) => (clearTimeout(timer), off(), resolve(params)));
+      const timer = setTimeout(() => (off(), this.waiters.delete(onClose), reject(new Error(`no ${method} within ${timeoutMs} ms`))), timeoutMs);
+      const off = this.on(method, (params) => (clearTimeout(timer), off(), this.waiters.delete(onClose), resolve(params)));
+      const onClose = (err) => (clearTimeout(timer), off(), reject(err));
+      this.waiters.add(onClose);
     });
   }
 

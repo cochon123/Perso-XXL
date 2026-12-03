@@ -5,6 +5,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sleep } from "./lib/cdp.mjs";
 import { createStage } from "./lib/stage.mjs";
+import { redactDeep } from "./lib/redact.mjs";
 
 const PROMPT_A = "Hide the ads, Shorts, cookie banner and the newsletter popup, and make the site dark with a pink accent.";
 const PROMPT_B = "Hide every video from these channels.";
@@ -153,13 +154,18 @@ try {
   stage.mark("end");
 } catch (err) {
   failed = err;
-  console.error("CAPTURE FAILED:", err.stack ?? err);
+  console.error("CAPTURE FAILED:", String(err.message ?? err));
   console.error(await stage.panelTranscript().catch(() => ""));
 } finally {
-  const index = await stage.stopRec().catch((e) => console.error(e));
-  await writeFile(join(stage.recDir ?? "/tmp", "transcripts.json"), JSON.stringify({ transcripts, timings }, null, 1)).catch(() => {});
+  const index = await stage.stopRec().catch((e) => console.error(String(e.message ?? e)));
+  await writeFile(join(stage.recDir ?? "/tmp", "transcripts.json"), JSON.stringify(redactDeep({ failed: Boolean(failed), transcripts, timings }), null, 1)).catch(() => {});
   console.log("frames:", index?.frames?.length, "timings(ms):", JSON.stringify(timings));
-  console.log("transcripts:\n", JSON.stringify(transcripts, null, 1));
-  await stage.close();
+  console.log("transcripts:\n", JSON.stringify(redactDeep(transcripts), null, 1));
+  try {
+    await stage.close();
+  } catch (err) {
+    failed = failed ?? err;
+    console.error("CLEANUP FAILED:", err.message);
+  }
 }
 process.exit(failed ? 1 : 0);

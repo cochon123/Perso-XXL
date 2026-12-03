@@ -8,6 +8,8 @@ import { sleep, waitFor } from "./cdp.mjs";
 import { createHuman } from "./human.mjs";
 import { startRecording } from "./recorder.mjs";
 import { createSession, startDemoServer } from "./session.mjs";
+import { onCleanup } from "./isolation.mjs";
+import { redact } from "./redact.mjs";
 
 export const VIEWPORT = { width: 1152, height: 648 };
 export const DSF = 1.4;
@@ -24,6 +26,7 @@ export function readOpenRouterKey() {
 
 export async function createStage() {
   const demo = await startDemoServer();
+  onCleanup("demo server", () => demo.close());
   const session = await createSession();
   const { cdp: page } = await session.openTab(demo.url);
   await page.send("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, deviceScaleFactor: DSF, mobile: false });
@@ -123,16 +126,34 @@ export async function createStage() {
       await waitFor(() => stage.pe("(() => { const b = document.querySelector('.icon-btn.stop'); return !!b && !b.hidden; })()"), 20_000, 100).catch(() => {});
       await waitFor(() => stage.pe("(() => { const b = document.querySelector('.icon-btn.stop'); return !b || b.hidden; })()"), timeoutMs, 400);
       stage.mark(`${label}:done`);
+      await stage.assertNoPanelError(label);
       return Date.now() - t0;
     },
-    panelTranscript: () => stage.pe("[...document.querySelectorAll('.bubble, .activity, .error')].map(e => e.className.split(' ')[0] + ': ' + e.textContent.trim().slice(0, 200)).join('\\n')"),
+    /** A provider or connection error in the panel makes the take invalid: abort, and never keep its text. */
+    async assertNoPanelError(label) {
+      const n = Number(await stage.pe(`document.querySelectorAll('.bubble.error').length`));
+      if (n > 0) throw new Error(`run ${label}: the panel showed an error bubble (text not saved); fix the provider/key and record again`);
+    },
+    panelTranscript: () => stage.pe("[...document.querySelectorAll('.bubble, .activity, .error')].map(e => e.className.split(' ').join('.') + ': ' + (e.classList.contains('error') ? '[error bubble, text withheld]' : e.textContent.trim().slice(0, 200))).join('\\n')").then(redact),
+    /** Idempotent. Always deletes the temp profile and home; throws if that failed. */
     async close() {
+      if (stage.closed) return;
+      stage.closed = true;
       stage.rec = null;
-      human.keycaps([]);
+      try {
+        await human.keycaps([]);
+      } catch {}
       browser.close();
       page.close();
-      await session.cleanup();
-      await demo.close();
+      const errors = [];
+      for (const fn of [() => session.cleanup(), () => demo.close()]) {
+        try {
+          await fn();
+        } catch (err) {
+          errors.push(err.message);
+        }
+      }
+      if (errors.length) throw new Error(errors.join("; "));
     },
   };
   return stage;

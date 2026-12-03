@@ -6,26 +6,40 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Cdp, sleep, waitFor } from "./cdp.mjs";
 import { CHROME } from "./session.mjs";
+import { assertIsolated, isolatedEnv, onCleanup, removeTree, stopChild } from "./isolation.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const OVERLAY_DIR = join(HERE, "..", "overlay");
 
 async function launch() {
   const profile = await mkdtemp(join(tmpdir(), "pxxl-render-"));
-  const child = spawn(
+  const env = isolatedEnv(profile);
+  assertIsolated(profile, env, []);
+  let child = null;
+  let done = false;
+  const cleanup = async () => {
+    if (done) return;
+    done = true;
+    await stopChild(child, 2000);
+    await removeTree(profile);
+  };
+  onCleanup(`renderer ${profile}`, cleanup);
+  child = spawn(
     CHROME,
-    ["--headless=new", "--no-sandbox", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--disable-gpu", "--hide-scrollbars", "--force-color-profile=srgb", "--allow-file-access-from-files", "--font-render-hinting=none", "about:blank"],
-    { stdio: "ignore" },
+    ["--headless=new", "--no-sandbox", `--user-data-dir=${join(profile, "data")}`, "--remote-debugging-port=0", "--no-first-run", "--disable-gpu", "--hide-scrollbars", "--force-color-profile=srgb", "--allow-file-access-from-files", "--font-render-hinting=none", "about:blank"],
+    { stdio: "ignore", env },
   );
-  const port = await waitFor(async () => Number((await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]), 30_000, 150);
+  const port = await waitFor(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error("renderer Chromium exited early");
+    return Number((await readFile(join(profile, "data", "DevToolsActivePort"), "utf8")).split("\n")[0]);
+  }, 30_000, 150);
   const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
   const browser = new Cdp(version.webSocketDebuggerUrl);
   return {
     browser,
     async close() {
       browser.close();
-      child.kill("SIGKILL");
-      await rm(profile, { recursive: true, force: true }).catch(() => {});
+      await cleanup();
     },
   };
 }
