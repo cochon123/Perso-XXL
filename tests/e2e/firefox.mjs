@@ -750,7 +750,7 @@ async function main() {
         await waitFor(() => dataset("probeRan"));
         const observe = () => bidi.json(optionsTab, `(async () => {
           const stored = (await browser.storage.local.get("javascriptSync")).javascriptSync;
-          return JSON.stringify({ dirty: stored?.dirty === true, api: typeof browser.userScripts?.getScripts === "function" });
+          return JSON.stringify({ dirty: stored?.pending === true, api: typeof browser.userScripts?.getScripts === "function" });
         })()`);
         expect((await bidi.json(optionsTab, `browser.permissions.remove({permissions:["userScripts"]}).then(JSON.stringify)`)) === true, "could not revoke the permission");
         // Without the permission the browser drops the registrations and the API is gone from a new context.

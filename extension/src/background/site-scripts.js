@@ -1,6 +1,6 @@
 import { parse } from "acorn";
 import { isModificationId } from "../../../shared/modification.js";
-import { createIntentState, createQueue } from "../common/script-intent.js";
+import { SYNC_KEY, createQueue, scriptSignature } from "../common/script-intent.js";
 
 export const SCRIPT_APPROVAL_PAGE = "scripts/approval.html";
 export const SCRIPT_SETTINGS_PAGE = "options/options.html";
@@ -87,21 +87,22 @@ ${script.javascript}
 }
 
 /**
- * Concurrency model (see docs/ARCHITECTURE.md):
- * - `queue` is the only serialization point. Everything that changes registration intent (a script save, enable,
- *   disable, delete, the global toggle, a site policy change) and every reconcile (startup, retry, alarms, tab
- *   events, the one that follows each intent change) runs as a task in it. The store takes the same queue.
- * - `intent` holds a revision and a dirty marker. An intent change is written in the same `storage.local.set` as the
- *   marker; a reconcile clears dirty only if the revision it started from is still the stored one.
- * - The in-memory copy of the marker is replaced only after storage acknowledged the write, and dropped when it fails.
- * - Tasks in the queue never throw out of a reconcile: failures stay dirty and are retried with backoff.
+ * Level-triggered reconciliation (see docs/ARCHITECTURE.md):
+ * - What the browser should have is computed from storage alone, and compared with `getScripts()` read inside the
+ *   queued task. Nothing cached ever decides that things are in sync.
+ * - `queue` is the only serialization point: every change to scripts or script settings, and every reconcile, is a task
+ *   in it (the store takes the same queue). A reconcile is an idempotent diff: it changes nothing, and writes nothing,
+ *   when browser and storage already agree.
+ * - Anything that may have changed the desired state (a relevant `storage.onChanged`, startup, the retry alarm, tab
+ *   events) just requests a reconcile. Requests are coalesced: at most one running and one queued.
+ * - The status record (`javascriptSync`) only tells the UI what the last reconcile found. It is rewritten only when its
+ *   content changes, and its absence never means "clean".
  */
 export function createSiteScripts({
   browser,
   store,
   area = browser.storage.local,
   queue = createQueue(),
-  intent = createIntentState({ area }),
   approvalMs = APPROVAL_MS,
 }) {
   let prompt = null;
@@ -121,78 +122,203 @@ export function createSiteScripts({
     return { enabled: stored?.enabled === true, sites: stored?.sites ?? {} };
   }
 
-  /**
-   * A change to the permission settings. It is an intent change like a script write: one storage write that also
-   * carries the marker, then a reconcile, all in one queue task.
-   */
+  /** A change to the permission settings: written and reconciled in one queue task. */
   const updateSettings = (update) =>
     queue.run(async () => {
       const current = await settings();
       update(current);
-      const marker = await intent.next();
-      await intent.write({ [SETTINGS_KEY]: current }, marker);
+      await area.set({ [SETTINGS_KEY]: current });
       await reconcileHeld();
       return current;
     });
 
-  // Retries are coalesced into one, and back off exponentially (capped) while the browser keeps refusing.
+  const registrationFor = (mod) => {
+    const script = validateScript({ title: mod.title, description: mod.request, javascript: mod.javascript }, mod.scope?.origin);
+    if (script.scope.origin !== mod.scope.origin) throw new Error("the saved origin does not match");
+    return {
+      id: REGISTRATION_PREFIX + mod.id,
+      matches: [matchPatternFor(script.scope.origin, { withPort: !browser.runtime.getBrowserInfo })],
+      js: [{ code: sourceFor(script) }],
+      runAt: "document_idle",
+      allFrames: false,
+      world: "USER_SCRIPT",
+      worldId: WORLD_PREFIX + mod.id,
+    };
+  };
+  const sameRegistration = (actual, wanted) =>
+    actual.worldId === wanted.worldId && actual.runAt === wanted.runAt && actual.js?.[0]?.code === wanted.js[0].code &&
+    JSON.stringify(actual.matches) === JSON.stringify(wanted.matches);
+
+  /** The registrations storage asks for: one per enabled JavaScript change, none while JavaScript is off. */
+  async function desiredScripts() {
+    const config = await settings();
+    const mods = (await store.list()).filter((mod) => typeof mod.javascript === "string");
+    const wanted = new Map();
+    for (const mod of config.enabled ? mods : []) {
+      if (!mod.enabled || !isModificationId(mod.id)) continue;
+      try {
+        const registration = registrationFor(mod);
+        wanted.set(registration.id, registration);
+      } catch (error) {
+        console.warn(`Perso XXL will not run "${mod.title}":`, error.message);
+      }
+    }
+    return { wanted, used: config.enabled || mods.length > 0 };
+  }
+
+  // The last reconcile's verdict, only a hint for deciding when to look again. Until one has run, we do not know.
+  let inSync = false;
+
+  /** Records what the UI should say. Written only when it changes; read from storage, not from memory. */
+  async function recordStatus({ pending, unknown = false, message = "", used }) {
+    const stored = (await area.get(SYNC_KEY))[SYNC_KEY];
+    const everUsed = used || stored?.used === true;
+    // "Unknown until the browser allows user scripts" is only worth saying where scripts are, or were, in use.
+    const show = pending && (!unknown || everUsed);
+    const next = { pending: show, unknown: show && unknown, message: show ? message : "", used: everUsed };
+    const same = ["pending", "unknown", "message", "used"].every((key) => (stored?.[key] ?? (key === "message" ? "" : false)) === next[key]);
+    if (!same) await area.set({ [SYNC_KEY]: next });
+  }
+
+  // Look again later while the browser keeps refusing: exponential backoff, capped.
   const RETRY_BASE_MS = 1000;
   const RETRY_CAP_MS = 30_000;
   let failures = 0;
   let notBefore = 0;
   let retryTimer = null;
-  let retrying = null;
-  // A full reconcile is owed until one has succeeded: at startup, after any failure (including a failed read of the
-  // marker, which leaves no revision to record it against) and after a change we did not make ourselves.
-  let fullOwed = true;
 
   /**
-   * Reconciles the browser's registrations with storage. Must run inside a queue task (the store calls it as its
-   * `afterWrite`); `sync` and `retry` are the queued entry points. It never throws: when the browser refuses (for
-   * example Chrome's "Allow user scripts" is off and `getScripts` rejects) or offers no API, the marker stays dirty,
-   * the message says why, and `retry` tries again later. A registration that could not be removed stays live until
-   * then. Resolves `{ ok, message }`. With `onlyIfDirty`, nothing happens when nothing is owed.
+   * Diffs the desired scripts against what the browser has and applies the difference. Must run inside a queue task
+   * (the store calls it as its `afterWrite`); `sync`, `retry` and `request` are the queued entry points. It never
+   * throws. Without usable access (no API, or Chrome's "Allow user scripts" is off and every call rejects) nothing
+   * can be diffed: the status says "unknown", and a registration the browser keeps, or restores later, is found by
+   * the next reconcile that can read it. Resolves `{ ok, message }`.
    */
-  async function reconcileHeld({ onlyIfDirty = false } = {}) {
-    let revision = null;
+  async function reconcileHeld() {
+    let used = false;
     try {
-      const owed = await intent.read();
-      if (onlyIfDirty && !owed.dirty && !fullOwed) return { ok: true };
-      revision = owed.revision;
-      if (!api()) {
-        // Without the API there is nothing to reconcile, and a missing marker (or a full reconcile still owed) is
-        // not something to tell the user about: it stays owed, in memory and in storage, until the API is back.
-        if (!owed.dirty || owed.missing) return { ok: true };
-        throw new Error("The browser has not allowed user scripts, so changes cannot be applied yet.");
+      const { wanted, used: wantedUsed } = await desiredScripts();
+      used = wantedUsed;
+      const userScripts = api();
+      const ours = async () => (await userScripts.getScripts()).filter((script) => script.id?.startsWith(REGISTRATION_PREFIX));
+      let actual;
+      try {
+        if (!userScripts) throw new Error("no userScripts API");
+        actual = await ours();
+      } catch {
+        throw Object.assign(new Error("The browser has not allowed user scripts, so changes cannot be applied yet."), { unknown: true });
       }
-      await reconcile();
+      const have = new Map(actual.map((script) => [script.id, script]));
+      const problems = [];
+      const attempt = async (task) => {
+        try {
+          await task();
+          return true;
+        } catch (error) {
+          problems.push(error);
+          return false;
+        }
+      };
+      // Removals first: the guarantee that matters is that nothing disabled or deleted starts again.
+      const stale = [...have.keys()].filter((id) => !wanted.has(id));
+      if (stale.length) await attempt(() => userScripts.unregister({ ids: stale }));
+      // Code is only added or changed in a world that is configured (messaging off, restrictive CSP).
+      const todo = [...wanted.values()].filter((script) => !have.has(script.id) || !sameRegistration(have.get(script.id), script));
+      const configured = new Map(((await userScripts.getWorldConfigurations?.().catch(() => null)) ?? []).map((world) => [world.worldId, world]));
+      const ready = [];
+      for (const script of todo) {
+        const world = configured.get(script.worldId);
+        const fine = world && world.messaging === false && world.csp === WORLD_CSP;
+        if (fine || await attempt(() => userScripts.configureWorld({ worldId: script.worldId, csp: WORLD_CSP, messaging: false }))) ready.push(script);
+      }
+      const changed = ready.filter((script) => have.has(script.id));
+      const fresh = ready.filter((script) => !have.has(script.id));
+      if (changed.length) await attempt(() => userScripts.update(changed));
+      if (fresh.length) await attempt(() => userScripts.register(fresh));
+      // Verify against what the browser has now. A world is reset only when no registration that really exists uses it.
+      const after = stale.length || todo.length ? await ours() : actual;
+      const inUse = new Set(after.map((script) => script.worldId));
+      for (const worldId of configured.keys()) {
+        if (worldId?.startsWith(WORLD_PREFIX) && !inUse.has(worldId)) await userScripts.resetWorldConfiguration?.(worldId).catch(() => {});
+      }
+      const afterById = new Map(after.map((script) => [script.id, script]));
+      const settled = after.every((script) => wanted.has(script.id)) && [...wanted.values()].every((script) => afterById.has(script.id));
+      if (!settled && !problems.length) problems.push(new Error("the browser does not have exactly the scripts that should run"));
+      if (problems.length) throw new Error(`The browser did not accept the change to user scripts: ${problems[0].message}`);
+      inSync = true;
       failures = 0;
       notBefore = 0;
-      await intent.settle(revision, { dirty: false });
-      fullOwed = false;
+      await recordStatus({ pending: false, used }).catch(() => {});
       return { ok: true };
     } catch (error) {
       const message = error?.message ?? String(error);
-      console.warn("Perso XXL could not update user scripts:", message);
-      // Whatever went wrong, even if nothing could be recorded, a full reconcile is still owed.
-      fullOwed = true;
+      inSync = false;
       failures += 1;
       notBefore = Date.now() + Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (failures - 1));
-      if (revision !== null) await intent.settle(revision, { dirty: true, message }).catch(() => {});
+      console.warn("Perso XXL could not update user scripts:", message);
+      await recordStatus({ pending: true, unknown: Boolean(error?.unknown), message, used }).catch(() => {});
       return { ok: false, message };
     }
   }
 
-  // Storage changed under us (`storage.local.clear()`, another context): the cached marker and what the browser
-  // registered can no longer be trusted. Drop the cache and queue a full reconcile. Our own writes are ignored.
+  // Requests are coalesced: one reconcile running, and at most one more waiting behind it.
+  let running = null;
+  let waiting = null;
+  function request() {
+    const start = () => {
+      running = queue.run(() => reconcileHeld()).finally(() => { running = null; });
+      return running;
+    };
+    if (!running) return start();
+    waiting ??= running.then(() => { waiting = null; return start(); });
+    return waiting;
+  }
+
+  /** A full reconcile, behind whatever is running. */
+  const sync = () => request();
+
+  /**
+   * Called on every background wake-up and page load. Looks again only while the last reconcile did not find browser
+   * and storage in step (or none has run yet), and, after a failure, not before its backoff has passed.
+   */
+  function retry() {
+    if (inSync) return Promise.resolve({ ok: true });
+    const wait = notBefore - Date.now();
+    if (wait > 0) {
+      retryTimer ??= setTimeout(() => {
+        retryTimer = null;
+        request();
+      }, wait);
+      return Promise.resolve({ ok: false, deferred: true });
+    }
+    return request();
+  }
+
+  // Storage changed (our own writes included: a reconcile that finds nothing to do changes and writes nothing).
+  // Only changes that can alter the desired scripts are worth a look; CSS-only saves are not.
   browser.storage?.onChanged?.addListener?.((changes, areaName) => {
-    if (areaName !== "local" || ![MODIFICATIONS_KEY, SETTINGS_KEY, "javascriptSync"].some((key) => key in changes)) return;
-    if (intent.isEcho(changes)) return;
-    intent.invalidate();
-    fullOwed = true;
-    notBefore = 0;
-    queue.run(() => reconcileHeld()).catch(() => {});
+    if (areaName !== "local") return;
+    const mods = changes[MODIFICATIONS_KEY];
+    const config = changes[SETTINGS_KEY];
+    const relevant =
+      (mods && scriptSignature(mods.oldValue) !== scriptSignature(mods.newValue)) ||
+      (config && (config.oldValue?.enabled === true) !== (config.newValue?.enabled === true)) ||
+      SYNC_KEY in changes;
+    if (relevant) {
+      notBefore = 0;
+      request().catch(() => {});
+    }
   });
+
+  /** What the user should be told: whether the browser has applied every change yet. Never syncs. */
+  async function syncStatus() {
+    try {
+      const stored = (await area.get(SYNC_KEY))[SYNC_KEY];
+      return stored?.pending ? { pending: true, message: stored.message ?? "" } : { pending: false };
+    } catch {
+      return { pending: false };
+    }
+  }
 
   /**
    * Whether the browser really lets us use user scripts right now. Chrome keeps the methods when its "Allow user
@@ -205,107 +331,6 @@ export function createSiteScripts({
     } catch {
       return false;
     }
-  }
-
-  /** A full reconcile, queued behind whatever is running. */
-  const sync = () => queue.run(() => reconcileHeld());
-
-  /**
-   * Called on every background wake-up and page load. Does nothing unless a reconcile is owed; at most one retry
-   * runs or waits at a time, and a retry that comes too soon is deferred to the end of the backoff.
-   */
-  function retry() {
-    if (retrying) return retrying;
-    const wait = notBefore - Date.now();
-    if (wait > 0) {
-      if (!retryTimer) {
-        retryTimer = setTimeout(() => {
-          retryTimer = null;
-          retry();
-        }, wait);
-      }
-      return Promise.resolve({ ok: false, deferred: true });
-    }
-    // The dirty check happens inside the queue task, so it sees every intent change queued before it.
-    retrying = queue.run(() => reconcileHeld({ onlyIfDirty: true })).finally(() => { retrying = null; });
-    return retrying;
-  }
-
-  /** What the user should be told: whether the browser has applied every change yet. Never syncs. */
-  async function syncStatus() {
-    try {
-      const current = await intent.read();
-      return current.dirty && !current.missing ? { pending: true, message: current.message } : { pending: false };
-    } catch {
-      return { pending: false };
-    }
-  }
-
-  async function reconcile() {
-    const userScripts = api();
-    const config = await settings();
-    const wanted = new Map();
-    if (config.enabled) {
-      for (const mod of await store.list()) {
-        if (!mod.enabled || typeof mod.javascript !== "string" || !isModificationId(mod.id)) continue;
-        try {
-          const script = validateScript({ title: mod.title, description: mod.request, javascript: mod.javascript }, mod.scope?.origin);
-          if (script.scope.origin !== mod.scope.origin) continue;
-          wanted.set(REGISTRATION_PREFIX + mod.id, {
-            id: REGISTRATION_PREFIX + mod.id,
-            matches: [matchPatternFor(script.scope.origin, { withPort: !browser.runtime.getBrowserInfo })],
-            js: [{ code: sourceFor(script) }],
-            runAt: "document_idle",
-            allFrames: false,
-            world: "USER_SCRIPT",
-            worldId: WORLD_PREFIX + mod.id,
-          });
-        } catch (error) {
-          console.warn(`Perso XXL will not run "${mod.title}":`, error.message);
-        }
-      }
-    }
-    const ours = async () => (await userScripts.getScripts()).filter((script) => script.id?.startsWith(REGISTRATION_PREFIX));
-    const existing = new Set((await ours()).map((script) => script.id));
-    const stale = [...existing].filter((id) => !wanted.has(id));
-    const problems = [];
-    const attempt = async (task) => {
-      try {
-        await task();
-        return true;
-      } catch (error) {
-        problems.push(error);
-        return false;
-      }
-    };
-    // Removals first: the guarantee that matters is that nothing disabled or deleted starts again. They never
-    // wait for, or depend on, anything that adds code.
-    if (stale.length) await attempt(() => userScripts.unregister({ ids: stale }));
-    // Code is only added or changed in a world that was configured successfully (messaging off, restrictive CSP).
-    const ready = [];
-    for (const script of wanted.values()) {
-      if (await attempt(() => userScripts.configureWorld({ worldId: script.worldId, csp: WORLD_CSP, messaging: false }))) ready.push(script);
-    }
-    const changed = ready.filter((script) => existing.has(script.id));
-    const fresh = ready.filter((script) => !existing.has(script.id));
-    if (changed.length) await attempt(() => userScripts.update(changed));
-    if (fresh.length) await attempt(() => userScripts.register(fresh));
-    // Worlds are only reset when no registration that really exists uses them: a removal that failed leaves its
-    // script live, and that script must keep its restrictive CSP and messaging-off configuration.
-    let after = null;
-    try {
-      after = await ours();
-      const inUse = new Set(after.map((script) => script.worldId));
-      for (const { worldId } of (await userScripts.getWorldConfigurations?.()) ?? []) {
-        if (worldId?.startsWith(WORLD_PREFIX) && !inUse.has(worldId)) await userScripts.resetWorldConfiguration(worldId);
-      }
-    } catch (error) {
-      // If the registrations cannot be read, nothing is reset and the state stays dirty.
-      if (!after) problems.push(error);
-    }
-    // What is actually registered must now be exactly what is wanted; anything else is not repaired yet.
-    if (after?.some((script) => !wanted.has(script.id)) && !problems.length) problems.push(new Error("a script that should be removed is still registered"));
-    if (problems.length) throw new Error(`The browser did not accept the change to user scripts: ${problems[0].message}`);
   }
 
   const belongsToOptions = (sender) =>

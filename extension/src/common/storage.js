@@ -3,7 +3,7 @@
 
 import { hostMatches, isModificationId, newModificationId, validateModification } from "../../../shared/modification.js";
 import { RPC } from "./messages.js";
-import { createQueue } from "./script-intent.js";
+import { createQueue, scriptSignature } from "./script-intent.js";
 
 const MODIFICATIONS = "modifications";
 const SETTINGS = "settings";
@@ -32,33 +32,27 @@ export function createStore({
   area = globalThis.chrome?.storage?.local,
   onChanged = globalThis.chrome?.storage?.onChanged,
   now = Date.now,
-  // The background shares one queue and the intent record with the scripts subsystem (see script-intent.js), so
-  // writes that change registered scripts and reconciles never interleave. Without them the store runs alone.
+  // The background shares one queue with the scripts subsystem (see script-intent.js), so writes that change
+  // registered scripts and reconciles never interleave. Without it the store runs alone.
   queue = createQueue(),
-  intent = null,
   afterWrite,
 } = {}) {
   // Read-modify-write cycles on the modifications object must not interleave.
   const exclusive = (task) => queue.run(task);
-  // What the browser's registered scripts are built from: any change to it needs a registration sync.
-  const scriptSignature = (all) =>
-    JSON.stringify(Object.entries(all).filter(([, mod]) => typeof mod?.javascript === "string").map(([id, mod]) => [id, mod.enabled, mod.javascript, mod.scope?.origin]));
   const signatures = new WeakMap();
   const readAll = async () => {
     const all = (await area.get(MODIFICATIONS))[MODIFICATIONS] ?? {};
     signatures.set(all, scriptSignature(all));
     return all;
   };
-  // A write that changes which scripts should be registered carries the intent marker in the same `area.set`
-  // (never one without the other) and then runs `afterWrite` (the reconcile) inside the same queue task. Other
-  // writes, such as a CSS save, never wait for or fail because of the scripts. `precommit`, when given, is the last
-  // thing awaited before the write: nothing else runs between its last check and the `area.set` call.
+  // A write that changes which scripts should be registered runs `afterWrite` (the reconcile) inside the same queue
+  // task. Other writes, such as a CSS save, never wait for or fail because of the scripts. `precommit`, when given,
+  // is the last thing awaited before the write: nothing else runs between its last check and the `area.set` call.
+  // What it returns (storage entries) is written in that same single write.
   const writeAll = async (all, { precommit } = {}) => {
     const touchesScripts = scriptSignature(all) !== signatures.get(all);
-    const marker = touchesScripts && intent ? await intent.next() : null;
     const extra = (await precommit?.()) ?? {};
-    if (intent) await intent.write({ [MODIFICATIONS]: all, ...extra }, marker);
-    else await area.set({ [MODIFICATIONS]: all, ...extra });
+    await area.set({ [MODIFICATIONS]: all, ...extra });
     if (touchesScripts) await afterWrite?.();
   };
 

@@ -2,7 +2,7 @@ import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import { createDispatcher } from "../extension/src/background/dispatcher.js";
 import { createSiteScripts, sourceFor, validateScript } from "../extension/src/background/site-scripts.js";
-import { createIntentState, createQueue } from "../extension/src/common/script-intent.js";
+import { createQueue } from "../extension/src/common/script-intent.js";
 import { createStore } from "../extension/src/common/storage.js";
 import { scopeMatches } from "../shared/modification.js";
 
@@ -61,7 +61,7 @@ function fakeUserScripts() {
 }
 
 /**
- * Production wiring (one queue, one intent record shared by the store and the scripts subsystem). `faults` lets a
+ * Production wiring (one queue shared by the store and the scripts subsystem). `faults` lets a
  * test fail or delay storage calls: `failSet` fails the next n writes, `failGet` the next n reads of that key,
  * `holdGet(key)` / `holdSet(values)` may return a promise the call waits for.
  */
@@ -111,11 +111,10 @@ function setup({ slowStore } = {}) {
   /** A fresh background (new queue, new caches) over the same storage and browser. */
   const wire = (wrap) => {
     const queue = createQueue();
-    const intent = createIntentState({ area });
     let scripts;
-    const baseStore = createStore({ area, queue, intent, afterWrite: () => scripts.reconcileHeld() });
-    scripts = createSiteScripts({ browser, store: wrap ? wrap(baseStore) : baseStore, queue, intent });
-    return { service: scripts, baseStore, intent };
+    const baseStore = createStore({ area, queue, afterWrite: () => scripts.reconcileHeld() });
+    scripts = createSiteScripts({ browser, store: wrap ? wrap(baseStore) : baseStore, queue });
+    return { service: scripts, baseStore };
   };
   const { service, baseStore } = wire(slowStore);
   const restart = () => wire();
@@ -458,8 +457,8 @@ describe("registered user scripts", () => {
     const { browser, service, configure } = setup();
     await configure();
     browser.userScripts = undefined;
-    await expect(service.sync()).resolves.toEqual({ ok: true });
-    expect(await service.syncStatus()).toEqual({ pending: false });
+    await expect(service.sync()).resolves.toMatchObject({ ok: false }); // nothing can be diffed without the API
+    expect(await service.syncStatus()).toEqual({ pending: true, message: expect.stringMatching(/not allowed/) });
   });
 
   it("does not use document-by-document injection", () => {
@@ -480,36 +479,39 @@ describe("revocation that the browser refuses", () => {
     return { ...t, mod };
   }
 
-  const later = (ms = 120_000) => vi.setSystemTime(Date.now() + ms);
-
-  it("keeps the failure pending, reports the write as done, and repairs it once the browser allows it again", async () => {
+  const withDate = async (task) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
+      await task((ms = 120_000) => vi.setSystemTime(Date.now() + ms));
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it("keeps the failure pending, reports the write as done, and repairs it once the browser allows it again", async () => {
+    await withDate(async (later) => {
       const { browser, ids, store, service, mod, data, configure } = await offScenario();
       await expect(store.setEnabled(mod.id, false)).resolves.toMatchObject({ enabled: false });
       expect(ids()).toEqual([PREFIX + mod.id]); // the old registration is still live
-      expect(await service.syncStatus()).toMatchObject({ pending: true, message: expect.stringMatching(/permission/) });
-      expect(data.javascriptSync).toMatchObject({ dirty: true, pending: true });
+      expect(await service.syncStatus()).toMatchObject({ pending: true, message: expect.stringMatching(/not allowed user scripts/) });
+      expect(data.javascriptSync).toMatchObject({ pending: true, unknown: true });
       // Reading the status never repairs anything.
       expect((await configure({ action: "status" })).sync.pending).toBe(true);
       later();
       await service.retry();
       expect(ids()).toEqual([PREFIX + mod.id]);
-      browser.userScripts.state.off = false; // the user flips the browser switch back on; only a retry notices
+      browser.userScripts.state.off = false; // the user flips the browser switch back on; only a look notices
       later();
       expect(await service.retry()).toEqual({ ok: true });
       expect(ids()).toEqual([]);
       expect(await service.syncStatus()).toEqual({ pending: false });
-      expect(data.javascriptSync).toMatchObject({ dirty: false, pending: false });
-    } finally {
-      vi.useRealTimers();
-    }
+      expect(data.javascriptSync).toMatchObject({ pending: false });
+    });
   });
 
   it("keeps a revocation owed across a restart where the API is absent, and repairs it when the API returns", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      const { browser, store, mod, data, restart } = await offScenario();
+    await withDate(async (later) => {
+      const { browser, store, mod, restart } = await offScenario();
       await store.remove(mod.id);
       expect(browser.userScripts.registered.size).toBe(1);
       const real = browser.userScripts;
@@ -517,94 +519,188 @@ describe("revocation that the browser refuses", () => {
       const { service: restarted } = restart();
       expect(await restarted.sync()).toMatchObject({ ok: false, message: expect.stringMatching(/not allowed user scripts/) });
       expect(await restarted.syncStatus()).toMatchObject({ pending: true });
-      expect(data.javascriptSync.dirty).toBe(true);
       browser.userScripts = real;
       real.state.off = false;
       later();
       expect(await restarted.retry()).toEqual({ ok: true });
       expect(real.registered.size).toBe(0);
-      expect(data.javascriptSync.dirty).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
+    });
   });
 
-  it("marks intent changes dirty up front, but not when nothing is owed and the API is absent", async () => {
-    const { browser, service, data, store, install, configure } = setup();
-    browser.userScripts = undefined;
-    expect(await service.sync()).toEqual({ ok: true });
-    expect(data.javascriptSync).toBeUndefined();
-    browser.userScripts = fakeUserScripts();
-    await configure();
-    const mod = await install();
-    expect(data.javascriptSync.dirty).toBe(false);
-    browser.userScripts.state.off = true;
-    await store.setEnabled(mod.id, false);
-    expect(data.javascriptSync.dirty).toBe(true);
-    browser.userScripts.state.off = false;
-    await service.sync();
-    await configure({ action: "forget", origin: FIRST }); // a policy change also marks and then clears
-    expect(data.javascriptSync.dirty).toBe(false);
-  });
-
-  it("never resets the world of a script whose removal failed", async () => {
-    const { browser, ids, store, service, install, configure } = setup();
-    await configure();
-    const mod = await install();
-    browser.userScripts.unregister.mockRejectedValue(new Error("refused"));
-    await store.setEnabled(mod.id, false);
-    expect(ids()).toEqual([PREFIX + mod.id]);
-    expect(browser.userScripts.worlds.get(`perso-xxl-${mod.id}`)).toMatchObject({ messaging: false, csp: expect.stringContaining("script-src 'none'") });
-    expect(browser.userScripts.resetWorldConfiguration).not.toHaveBeenCalled();
-    expect((await service.syncStatus()).pending).toBe(true);
-    // Once the removal works, the world goes with the script.
-    browser.userScripts.unregister.mockImplementation(async ({ ids: gone }) => gone.forEach((id) => browser.userScripts.registered.delete(id)));
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
+  it("removes approved code after storage is cleared while the API is hidden and then comes back", async () => {
+    await withDate(async (later) => {
+      const { browser, area, ids, data, service, install, configure } = setup();
+      await configure();
+      await install();
+      browser.userScripts.state.off = true; // Chrome hides the API; it keeps the registration and restores it later
+      await area.clear();
+      await vi.waitFor(() => expect(browser.userScripts.getScripts.mock.calls.length).toBeGreaterThan(0));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ids()).toHaveLength(1);
+      expect(await service.syncStatus()).toEqual({ pending: false }); // nothing left in storage that says scripts were used
+      expect(data.javascriptSync).toBeUndefined();
+      browser.userScripts.state.off = false;
       later();
-      await service.retry();
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(browser.userScripts.worlds.has(`perso-xxl-${mod.id}`)).toBe(false);
-    expect((await service.syncStatus()).pending).toBe(false);
+      expect((await service.retry()).ok).toBe(true); // storage and getScripts() are all it needs
+      expect(ids()).toEqual([]);
+    });
   });
 
-  it("coalesces retries, backs off after a failure and rechecks dirtiness at the front of the queue", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
+  it("is not fooled by an outside write of the same value followed by our own failed write", async () => {
+    const { browser, area, ids, data, store, faults, install, configure, service } = setup();
+    await configure();
+    const mod = await install();
+    await service.sync();
+    const calls = browser.userScripts.getScripts.mock.calls.length;
+    await area.set({ modifications: structuredClone(data.modifications) }); // another context writes what is already there
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls); // same scripts: nothing to look at
+    faults.failSet = 1;
+    await expect(store.setEnabled(mod.id, false)).rejects.toThrow(/write failed/);
+    expect((await store.get(mod.id)).enabled).toBe(true);
+    expect(ids()).toEqual([PREFIX + mod.id]); // browser and storage still agree
+    expect(await service.syncStatus()).toEqual({ pending: false });
+    await store.setEnabled(mod.id, false); // and the next real change is applied
+    expect(ids()).toEqual([]);
+  });
+
+  it("does no userScripts calls and writes no status for a CSS-only save", async () => {
+    const { browser, faults, store, install, configure } = setup();
+    await configure();
+    await install();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const calls = () => Object.values(browser.userScripts).filter((fn) => fn?.mock).reduce((sum, fn) => sum + fn.mock.calls.length, 0);
+    const before = calls();
+    faults.sets.length = 0;
+    const saved = await store.save({ title: "Dark", scope: { host: "example.test" }, css: "body{color:red!important}" });
+    expect(saved.ok).toBe(true);
+    await store.setEnabled(saved.value.id, false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls()).toBe(before);
+    expect(faults.sets.every((values) => !("javascriptSync" in values))).toBe(true);
+  });
+
+  it("does not run a second pass that writes again after its own status write", async () => {
+    const { browser, faults, install, configure } = setup();
+    await configure();
+    faults.sets.length = 0;
+    await install();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // Nothing changed in what the status says, so nothing is written, and the pass its change triggered writes nothing.
+    expect(faults.sets.filter((values) => "javascriptSync" in values)).toHaveLength(0);
+    // A failure changes it: written once, and the pass that write triggers writes nothing more.: its status is written once, and the pass its own write triggers writes nothing.
+    browser.userScripts.state.off = true;
+    faults.sets.length = 0;
+    await install({ title: "Another" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(faults.sets.filter((values) => "javascriptSync" in values)).toHaveLength(1);
+  });
+
+  it("coalesces requests: one reconcile running and at most one more waiting", async () => {
+    const { browser, service, install, configure } = setup();
+    await configure();
+    await install();
+    const calls = () => browser.userScripts.getScripts.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const start = calls();
+    await service.sync();
+    const perPass = calls() - start;
+    const gate = deferred();
+    const read = browser.userScripts.getScripts.getMockImplementation();
+    browser.userScripts.getScripts.mockImplementationOnce(async () => {
+      await gate.promise;
+      return read();
+    });
+    const before = calls();
+    const requests = Array.from({ length: 6 }, () => service.sync());
+    gate.resolve();
+    await Promise.all(requests);
+    expect(calls() - before).toBe(perPass * 2);
+  });
+
+  it("backs off after failures, defers early retries to one timer, and goes quiet once in sync", async () => {
+    await withDate(async (later) => {
       const { browser, store, service, mod } = await offScenario();
       await store.setEnabled(mod.id, false);
       const calls = () => browser.userScripts.getScripts.mock.calls.length;
       const before = calls();
-      // Too soon after the failure: deferred, nothing runs.
       expect(await service.retry()).toMatchObject({ deferred: true });
       expect(calls()).toBe(before);
-      later();
-      const [one, two, three] = [service.retry(), service.retry(), service.retry()];
-      expect(one).toBe(two);
-      expect(two).toBe(three);
-      await one;
-      expect(calls()).toBe(before + 1); // one attempt for three triggers
-      // Backoff grows (2 s now) but is capped.
       for (let i = 0; i < 12; i += 1) {
         later(60_000);
         await service.retry();
       }
-      const stamp = Date.now();
       later(29_000);
-      expect(await service.retry()).toMatchObject({ deferred: true });
-      expect(Date.now() - stamp).toBe(29_000);
+      expect(await service.retry()).toMatchObject({ deferred: true }); // capped at 30 s
       browser.userScripts.state.off = false;
       later(31_000);
       expect((await service.retry()).ok).toBe(true);
-      // Repaired: further retries do not touch the browser.
       const done = calls();
       await service.retry();
       expect(calls()).toBe(done);
-    } finally {
-      vi.useRealTimers();
-    }
+    });
+  });
+
+  it("applies a disable that lands while a retry is running, from storage, not from what the retry started with", async () => {
+    await withDate(async (later) => {
+      const { browser, ids, store, service, data, install, configure } = setup();
+      await configure();
+      const a = await install({ title: "A" });
+      const b = await install({ title: "B" });
+      browser.userScripts.state.off = true;
+      await store.setEnabled(a.id, false);
+      browser.userScripts.state.off = false;
+      later();
+      const gate = deferred();
+      const read = browser.userScripts.getScripts.getMockImplementation();
+      browser.userScripts.getScripts.mockImplementationOnce(async () => {
+        const list = await read();
+        await gate.promise;
+        return list;
+      });
+      const before = browser.userScripts.getScripts.mock.calls.length;
+      const running = service.retry();
+      await vi.waitFor(() => expect(browser.userScripts.getScripts.mock.calls.length).toBe(before + 1));
+      const disabling = store.setEnabled(b.id, false);
+      gate.resolve();
+      expect((await running).ok).toBe(true);
+      await disabling;
+      expect(ids()).toEqual([]);
+      expect(data.javascriptSync).toMatchObject({ pending: false });
+    });
+  });
+
+  it("keeps the queue usable after a failed read: the next reconcile succeeds", async () => {
+    const { ids, store, faults, install, configure, service } = setup();
+    await configure();
+    const mod = await install();
+    await new Promise((resolve) => setTimeout(resolve, 20)); // let the reconcile the install requested finish
+    faults.failGet = "modifications";
+    faults.failGetCount = 1;
+    expect((await service.sync()).ok).toBe(false);
+    expect((await service.sync()).ok).toBe(true);
+    expect((await store.setEnabled(mod.id, false)).enabled).toBe(false);
+    expect(ids()).toEqual([]);
+  });
+
+  it("never resets the world of a script whose removal failed", async () => {
+    await withDate(async (later) => {
+      const { browser, ids, store, service, install, configure } = setup();
+      await configure();
+      const mod = await install();
+      browser.userScripts.unregister.mockRejectedValue(new Error("refused"));
+      await store.setEnabled(mod.id, false);
+      expect(ids()).toEqual([PREFIX + mod.id]);
+      expect(browser.userScripts.worlds.get(`perso-xxl-${mod.id}`)).toMatchObject({ messaging: false, csp: expect.stringContaining("script-src 'none'") });
+      expect(browser.userScripts.resetWorldConfiguration).not.toHaveBeenCalled();
+      expect((await service.syncStatus()).pending).toBe(true);
+      // Once the removal works, the world goes with the script.
+      browser.userScripts.unregister.mockImplementation(async ({ ids: gone }) => gone.forEach((id) => browser.userScripts.registered.delete(id)));
+      later();
+      await service.retry();
+      expect(browser.userScripts.worlds.has(`perso-xxl-${mod.id}`)).toBe(false);
+      expect((await service.syncStatus()).pending).toBe(false);
+    });
   });
 
   it("tells the agent when a disable or delete is saved but not yet applied", async () => {
@@ -622,14 +718,6 @@ describe("revocation that the browser refuses", () => {
     expect(gone.content[0].text).toMatch(/Deleted .*Saved, but the browser has not applied it yet/);
   });
 
-  it("does not make an unrelated CSS write fail, and does not even touch registrations for it", async () => {
-    const { browser, store } = await offScenario();
-    const calls = browser.userScripts.getScripts.mock.calls.length;
-    const saved = await store.save({ title: "Dark", scope: { host: "example.test" }, css: "body{color:red!important}" });
-    expect(saved.ok).toBe(true);
-    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls);
-  });
-
   it("tells the agent when a saved script could not be registered yet", async () => {
     const { browser, service, store, configure } = setup();
     await configure();
@@ -645,23 +733,17 @@ describe("revocation that the browser refuses", () => {
     expect(await store.list()).toHaveLength(1);
   });
 
-  it("never adds or changes code in a world that failed to configure, but still removes", async () => {
+  it("never adds code in a world that failed to configure, but still removes", async () => {
     const { browser, ids, store, install, configure } = setup();
     await configure();
     const gone = await install({ title: "Gone" });
     await store.setEnabled(gone.id, false);
     expect(ids()).toEqual([]);
     const keep = await install({ title: "Keep" });
-    expect(ids()).toEqual([PREFIX + keep.id]);
-    // From now on configuring a world fails: an edit must not be applied, a revocation still must.
     browser.userScripts.configureWorld.mockRejectedValue(new Error("no world"));
-    const edit = validateScript({ ...input, title: "Keep", javascript: "globalThis.edited = 1;" }, FIRST);
-    await store.saveScript(edit, keep.id);
-    expect(browser.userScripts.registered.get(PREFIX + keep.id).js[0].code).not.toContain("edited");
-    expect(browser.userScripts.update).not.toHaveBeenCalled();
     const fresh = await install({ title: "Fresh" });
     expect(browser.userScripts.registered.has(PREFIX + fresh.id)).toBe(false);
-    expect((await configure({ action: "status" })).sync.pending).toBe(true);
+    expect(ids()).toEqual([PREFIX + keep.id]);
     await store.setEnabled(keep.id, false);
     expect(ids()).toEqual([]);
   });
@@ -734,264 +816,39 @@ describe("the last check before saving", () => {
   });
 });
 
-describe("one queue, one revision: intent changes and reconciles never interleave", () => {
-  const withDate = async (task) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      await task((ms = 120_000) => vi.setSystemTime(Date.now() + ms));
-    } finally {
-      vi.useRealTimers();
-    }
-  };
-
-  it("keeps the intent dirty when a disable lands while a retry is running, even if the next reconcile cannot run", async () => {
-    await withDate(async (later) => {
-      const { browser, ids, store, service, data, install, configure, restart } = setup();
-      await configure();
-      const a = await install({ title: "A" });
-      const b = await install({ title: "B" });
-      // A's revocation is owed because the browser refused it.
-      browser.userScripts.state.off = true;
-      await store.setEnabled(a.id, false);
-      browser.userScripts.state.off = false;
-      later();
-      // The retry starts (its read of the registrations is held)...
-      const gate = deferred();
-      const read = browser.userScripts.getScripts.getMockImplementation();
-      browser.userScripts.getScripts.mockImplementationOnce(async () => {
-        const list = await read();
-        await gate.promise;
-        return list;
-      });
-      const before = browser.userScripts.getScripts.mock.calls.length;
-      const running = service.retry();
-      await vi.waitFor(() => expect(browser.userScripts.getScripts.mock.calls.length).toBe(before + 1));
-      // ...a disable lands while it runs (it queues behind it); the browser refuses that one's removal.
-      const unregister = browser.userScripts.unregister.getMockImplementation();
-      let calls = 0;
-      browser.userScripts.unregister.mockImplementation(async (arg) => {
-        calls += 1;
-        if (calls === 2) throw new Error("refused");
-        return unregister(arg);
-      });
-      const disabling = store.setEnabled(b.id, false);
-      gate.resolve();
-      expect((await running).ok).toBe(true); // the retry repaired what it knew about: A
-      await disabling;
-      // The retry did not clear what the disable owes.
-      expect(ids()).toEqual([PREFIX + b.id]);
-      expect(await service.syncStatus()).toMatchObject({ pending: true });
-      expect(data.javascriptSync.dirty).toBe(true);
-      // A later start-up where the API is missing still knows a removal is owed.
-      const real = browser.userScripts;
-      browser.userScripts = undefined;
-      const { service: cold } = restart();
-      expect(await cold.sync()).toMatchObject({ ok: false });
-      expect(await cold.syncStatus()).toMatchObject({ pending: true });
-      browser.userScripts = real;
-      later();
-      expect((await cold.retry()).ok).toBe(true);
-      expect(ids()).toEqual([]);
-      expect(data.javascriptSync.dirty).toBe(false);
-    });
-  });
-
-  it("only clears dirty for the revision a reconcile started from", async () => {
-    const { data } = setup();
-    const area = { get: async (key) => ({ [key]: structuredClone(data[key]) }), set: async (values) => Object.assign(data, structuredClone(values)) };
-    const intent = createIntentState({ area });
-    const first = await intent.next();
-    await intent.write({ x: 1 }, first);
-    expect(first.revision).toBe(1);
-    const started = (await intent.read()).revision;
-    await intent.write({ x: 2 }, await intent.next()); // an intent change lands
-    expect(await intent.settle(started, { dirty: false })).toBe(false);
-    expect(data.javascriptSync).toMatchObject({ dirty: true, revision: 2 });
-    expect(await intent.settle(2, { dirty: false })).toBe(true);
-    expect(data.javascriptSync).toMatchObject({ dirty: false, revision: 2 });
-    expect(data.x).toBe(2);
-  });
-
-  it("writes the intent and its marker in one storage write, and never the intent without the marker", async () => {
-    const { store, faults, install, configure, data } = setup();
-    await configure();
-    faults.sets.length = 0;
-    const mod = await install();
-    expect(faults.sets[0]).toHaveProperty("modifications");
-    expect(faults.sets[0].javascriptSync).toMatchObject({ dirty: true });
-    await store.setEnabled(mod.id, false);
-    const intentSets = faults.sets.filter((values) => "modifications" in values || "javascriptPermissions" in values);
-    expect(intentSets.every((values) => values.javascriptSync?.dirty === true)).toBe(true);
-    faults.sets.length = 0;
-    await configure({ action: "forget", origin: FIRST });
-    expect(faults.sets[0]).toHaveProperty("javascriptPermissions");
-    expect(faults.sets[0].javascriptSync.revision).toBeGreaterThan(0);
-    expect(data.javascriptSync.revision).toBeGreaterThanOrEqual(3);
-  });
-
-  it("does not trust a marker that never became durable: a failed write drops the cache", async () => {
-    const { browser, store, faults, install, configure, data, ids } = setup();
-    await configure();
-    const mod = await install();
-    expect(data.javascriptSync.dirty).toBe(false);
-    faults.failSet = 1;
-    await expect(store.setEnabled(mod.id, false)).rejects.toThrow(/write failed/);
-    expect((await store.get(mod.id)).enabled).toBe(true); // nothing was stored without its marker
-    expect(data.javascriptSync.dirty).toBe(false);
-    // The second disable must persist its marker rather than assume dirty from the failed attempt.
-    browser.userScripts.state.off = true;
-    await store.setEnabled(mod.id, false);
-    expect(data.javascriptSync.dirty).toBe(true);
-    expect(ids()).toEqual([PREFIX + mod.id]);
-  });
-
-  it("re-reads storage after a failed marker write even when the failed marker had been the latest in memory", async () => {
-    const { browser, store, faults, install, configure, data } = setup();
-    await configure();
-    const mod = await install();
-    browser.userScripts.state.off = true;
-    await store.setEnabled(mod.id, false); // dirty is durable, revision r
-    const revision = data.javascriptSync.revision;
-    faults.failSet = 1;
-    await expect(store.setEnabled(mod.id, true)).rejects.toThrow(/write failed/);
-    await store.setEnabled(mod.id, true);
-    expect(data.javascriptSync.revision).toBe(revision + 1); // the failed attempt left no gap and no stale cache
-    expect(data.javascriptSync.dirty).toBe(true);
-  });
-
-  it("checks cancellation after the (possibly slow) marker preparation, and stores script and marker in one write", async () => {
+describe("the last check before the single write", () => {
+  it("rechecks cancellation after the final reads, and stores script and site decision in one write", async () => {
     const gate = deferred();
     const { browser, data, faults, store, propose, choose } = setup();
-    data.javascriptPermissions = { enabled: true, sites: {} }; // no earlier write: the intent record is read cold
+    data.javascriptPermissions = { enabled: true, sites: {} };
     const abort = new AbortController();
+    let reads = 0;
     let held = false;
     faults.holdGet = (key) => {
-      if (key !== "javascriptSync") return undefined;
+      if (key !== "javascriptPermissions" || ++reads !== 3) return undefined; // 1: entry, 2: after the answer, 3: inside the commit
       held = true;
       return gate.promise;
     };
     const saving = propose({ signal: abort.signal });
-    await choose("once");
-    // The commit has passed every early check and is inside the store's write, waiting for its marker.
+    await choose("always");
     await vi.waitFor(() => expect(held).toBe(true));
     abort.abort();
     gate.resolve();
-    // Only the final check, made after the marker was prepared, can refuse with this message.
     await expect(saving).rejects.toThrow(/^JavaScript was not approved\.$/);
     expect(await store.list()).toEqual([]);
     expect(faults.sets.some((values) => "modifications" in values)).toBe(false);
-    // Uncancelled, the script and its marker land in one write.
     faults.holdGet = null;
     browser.windows.create.mockClear();
     const next = propose({ title: "Second" });
-    await choose("once");
+    await choose("always");
     await next;
     const writes = faults.sets.filter((values) => "modifications" in values);
     expect(writes).toHaveLength(1);
-    expect(writes[0].javascriptSync).toMatchObject({ dirty: true });
-  });
-
-  it("keeps the queue usable after a failed read: the next retry succeeds", async () => {
-    await withDate(async (later) => {
-      const { browser, store, faults, install, configure, data, restart, ids } = setup();
-      await configure();
-      const mod = await install();
-      browser.userScripts.state.off = true;
-      await store.setEnabled(mod.id, false);
-      browser.userScripts.state.off = false;
-      const { service: cold, baseStore } = restart();
-      faults.failGet = "javascriptSync";
-      faults.failGetCount = 1;
-      later();
-      const failed = await cold.retry();
-      expect(failed.ok).toBe(false);
-      expect(failed.message).toMatch(/read failed/);
-      later();
-      expect((await cold.retry()).ok).toBe(true);
-      expect(ids()).toEqual([]);
-      expect(data.javascriptSync.dirty).toBe(false);
-      // The shared queue still runs store writes too.
-      expect((await baseStore.setEnabled(mod.id, true)).enabled).toBe(true);
-    });
+    expect(writes[0].javascriptPermissions.sites[FIRST]).toBe("always");
   });
 });
 
-describe("storage changes we did not make, and unreliable access", () => {
-  const withDate = async (task) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      await task((ms = 120_000) => vi.setSystemTime(Date.now() + ms));
-    } finally {
-      vi.useRealTimers();
-    }
-  };
-
-  it("removes approved code when storage is cleared behind our back, even though the cached marker was clean", async () => {
-    const { browser, area, ids, data, install, configure, service } = setup();
-    await configure();
-    await install();
-    expect(ids()).toHaveLength(1);
-    expect(data.javascriptSync.dirty).toBe(false);
-    await area.clear(); // storage.local.clear(), a reset or an import from elsewhere
-    await vi.waitFor(() => expect(ids()).toEqual([]));
-    await vi.waitFor(() => expect(data.javascriptSync).toMatchObject({ dirty: false }));
-    expect(browser.userScripts.registered.size).toBe(0);
-    expect(await service.syncStatus()).toEqual({ pending: false });
-  });
-
-  it("ignores the echo of its own writes", async () => {
-    const { browser, install, configure, store } = setup();
-    await configure();
-    const mod = await install();
-    await store.setEnabled(mod.id, true);
-    const calls = browser.userScripts.getScripts.mock.calls.length;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls);
-  });
-
-  it("treats a missing marker as dirty: with no API it stays owed, with the API it reconciles", async () => {
-    await withDate(async (later) => {
-      const { browser, ids, install, configure, data, restart } = setup();
-      await configure();
-      await install();
-      for (const key of Object.keys(data)) delete data[key]; // cleared with nobody listening (browser was closed)
-      const real = browser.userScripts;
-      browser.userScripts = undefined;
-      const { service: cold } = restart();
-      expect(await cold.sync()).toEqual({ ok: true });
-      expect(data.javascriptSync).toBeUndefined(); // not recorded as clean
-      expect(await cold.syncStatus()).toEqual({ pending: false }); // and not something to nag the user about
-      browser.userScripts = real;
-      later();
-      expect((await cold.retry()).ok).toBe(true);
-      expect(ids()).toEqual([]);
-      expect(data.javascriptSync).toMatchObject({ dirty: false });
-    });
-  });
-
-  it("keeps a full reconcile owed after a failed first read of the marker", async () => {
-    await withDate(async (later) => {
-      const { browser, ids, install, configure, faults, restart } = setup();
-      await configure();
-      await install();
-      // An orphan the clean marker knows nothing about.
-      browser.userScripts.registered.set(PREFIX + "mod_orphan", { id: PREFIX + "mod_orphan", matches: ["https://example.test/*"], js: [{ code: "1;" }] });
-      const { service: cold } = restart();
-      faults.failGet = "javascriptSync";
-      faults.failGetCount = 1;
-      expect((await cold.sync()).ok).toBe(false);
-      later();
-      expect((await cold.retry()).ok).toBe(true); // the marker reads clean, but the full reconcile was still owed
-      expect(ids().some((id) => id.endsWith("mod_orphan"))).toBe(false);
-      expect(ids()).toHaveLength(1);
-      // Once it succeeded, retries are quiet again.
-      const calls = browser.userScripts.getScripts.mock.calls.length;
-      later();
-      await cold.retry();
-      expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls);
-    });
-  });
-
+describe("unreliable access and the approval commit", () => {
   it("does not prompt when the browser has the methods but rejects every call", async () => {
     const { browser, configure, propose, store } = setup();
     await configure();
@@ -1027,7 +884,6 @@ describe("storage changes we did not make, and unreliable access", () => {
     const writes = faults.sets.filter((values) => "modifications" in values);
     expect(writes).toHaveLength(1);
     expect(writes[0].javascriptPermissions.sites[FIRST]).toBe("always");
-    expect(writes[0].javascriptSync.dirty).toBe(true);
     expect(data.javascriptPermissions.sites[FIRST]).toBe("always");
 
     // A failing write loses both: the user is asked again next time instead of silently getting a one-time approval.

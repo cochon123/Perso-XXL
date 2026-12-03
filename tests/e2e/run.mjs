@@ -919,7 +919,7 @@ async function main() {
           const stored = (await chrome.storage.local.get("javascriptSync")).javascriptSync;
           let registered = null;
           try { registered = (await chrome.userScripts.getScripts()).map((script) => script.id); } catch {}
-          return { dirty: stored?.dirty === true, registered };
+          return { dirty: stored?.pending === true, registered };
         })()`);
         const owed = await observe();
         expect(owed.dirty === true && owed.registered === null, `the failed revocation should be owed while the switch is off: ${JSON.stringify(owed)}`);
