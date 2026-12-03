@@ -10,6 +10,7 @@
 //   node tests/e2e/run.mjs                     # build, deterministic steps, then the real-model runs
 //   node tests/e2e/run.mjs --skip-build       # reuse dist/chrome
 //   node tests/e2e/run.mjs --skip-agent       # only the deterministic steps (no model use)
+//   node tests/e2e/run.mjs --skip-scripts     # leave out the opt-in JavaScript (user scripts) checks
 // Env: PXXL_CHROME=/path/to/chrome overrides the Chromium binary.
 //
 // Nothing outside a temp directory is touched: HOME, CLAUDE_CONFIG_DIR and CODEX_HOME are temporary while `setup` runs.
@@ -40,7 +41,7 @@ const MODEL = "claude-haiku-5-5";
 
 const EXPECTED_TOOLS = [
   "list_tabs", "read_page", "find_elements", "get_user_selection", "screenshot", "preview_modification",
-  "clear_preview", "save_modification", "list_modifications", "set_modification_enabled", "delete_modification",
+  "clear_preview", "save_modification", "save_javascript", "list_modifications", "set_modification_enabled", "delete_modification",
 ];
 const EXPECTED_MRBEAST = 5; // channel "MrBeast" cards in fixture.html
 const AGENT_PROMPT = "On my open browser tab (the fixture page), hide the Shorts shelf and every video from MrBeast. Save it.";
@@ -649,10 +650,10 @@ async function main() {
       return `${s.cards.length} cards, shelf visible`;
     });
 
-    await check("2. MCP tools/list returns the 11 tools (and initialize carries instructions)", async () => {
+    await check("2. MCP tools/list returns the 12 tools (and initialize carries instructions)", async () => {
       const r = await mcp.request("tools/list", {});
       const names = r.tools.map((t) => t.name);
-      expect(names.length === 11, `expected 11 tools, got ${names.length}: ${names.join(", ")}`);
+      expect(names.length === EXPECTED_TOOLS.length, `expected ${EXPECTED_TOOLS.length} tools, got ${names.length}: ${names.join(", ")}`);
       const missing = EXPECTED_TOOLS.filter((n) => !names.includes(n));
       expect(!missing.length, `missing tools: ${missing.join(", ")}`);
       return `${names.length} tools`;
@@ -795,6 +796,61 @@ async function main() {
       options = await openExtensionPage(port, "options/options.html");
       return `reconnected in ${((Date.now() - relaunched.started) / 1000).toFixed(1)} s, install id ${after} unchanged`;
     });
+
+    if (!argv.has("--skip-scripts")) {
+      await check("javascript. MCP approval runs a script with direct network access blocked", async () => {
+        const tab = untrustedJson(await mcp.call("list_tabs", {})).find((entry) => entry.url === PAGE_URL);
+        const permissions = await openTab(port, `chrome://extensions/?id=${CHROME_EXTENSION_IDS[0]}`);
+        try {
+          await permissions.eval(`new Promise((resolve, reject) => chrome.developerPrivate.updateExtensionConfiguration(
+            { extensionId: ${JSON.stringify(CHROME_EXTENSION_IDS[0])}, userScriptsAccess: true },
+            () => chrome.runtime.lastError ? reject(new Error(chrome.runtime.lastError.message)) : resolve(true)
+          ))`);
+        } finally {
+          permissions.close();
+        }
+        const config = await options.eval(`chrome.runtime.sendMessage({type:"pxxl:script-settings",action:"enable",enabled:true})`);
+        expect(config.result?.available, JSON.stringify(config));
+        const proposal = {
+          tabId: tab.id,
+          title: "Change the player speed",
+          description: "Set a fixture attribute and check the browser blocks direct fetch.",
+          javascript: `document.body.dataset.scriptRan = "true";
+    const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
+    Promise.allSettled(probes).then((results) => {
+      document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
+    });`,
+        };
+        const pending = mcp.call("save_javascript", proposal);
+        const approval = await attachToPage(port, (t) => t.url.includes("/scripts/approval.html?request="));
+        try {
+          await waitFor(() => approval.eval(`document.querySelector("#behavior").textContent === ${JSON.stringify(proposal.title)}`));
+          expect(!(await page.eval("document.body.dataset.scriptRan")), "JavaScript ran before approval");
+          const rect = await approval.eval(`(() => {
+            const r = document.querySelector('[data-decision="once"]').getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+          })()`);
+          await approval.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...rect });
+          await approval.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...rect });
+        } finally {
+          approval.close();
+        }
+        const result = await pending;
+        expect(!result.isError, textOf(result));
+        const mod = JSON.parse(textOf(await mcp.call("list_modifications", {}))).find((m) => m.title === proposal.title);
+        expect(mod?.scope.origin === new URL(PAGE_URL).origin, JSON.stringify(mod));
+        await page.send("Page.bringToFront");
+        await reloadPage(page);
+        await waitFor(() => page.eval("document.body.dataset.scriptNetwork"));
+        expect(await page.eval("document.body.dataset.scriptNetwork === 'blocked'"), "User script could make a direct fetch");
+        expect(await page.eval('fetch("/js-network-probe").then(() => true)'), "the site lost access to its own fetch");
+        expect(!(await mcp.call("set_modification_enabled", { id: mod.id, enabled: false })).isError, "could not turn off the script");
+        await reloadPage(page);
+        expect(!(await page.eval("document.body.dataset.scriptRan")), "disabled JavaScript ran on reload");
+        await mcp.call("delete_modification", { id: mod.id });
+        return "browser approval required, fetch blocked, disable takes effect on reload";
+      });
+    }
 
     if (argv.has("--skip-agent")) {
       log("SKIP real-model runs (--skip-agent)");

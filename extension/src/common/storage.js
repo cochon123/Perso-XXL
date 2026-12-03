@@ -44,6 +44,9 @@ export function createStore({
 
   /** Validate and write one modification; `all` is mutated. Returns `{ok, value, warnings}` or `{ok:false, errors}`. */
   function put(all, input, id) {
+    if (Object.hasOwn(input, "javascript") || all[id]?.javascript) {
+      return { ok: false, errors: ["JavaScript must be proposed and approved on its website."] };
+    }
     const raw = { ...input };
     for (const field of MANAGED_FIELDS) delete raw[field];
     const checked = validateModification(raw);
@@ -92,6 +95,27 @@ export function createStore({
         const result = put(all, input, id ?? newModificationId());
         if (result.ok) await writeAll(all);
         return result;
+      });
+    },
+
+    /** Called by the background only after validating the site and obtaining approval. */
+    saveScript(script, id) {
+      return exclusive(async () => {
+        const all = await readAll();
+        const previous = id ? all[id] : null;
+        if (id && (!previous?.javascript || previous.scope.origin !== script.scope.origin)) {
+          throw new Error("The saved JavaScript change was removed or changed before approval.");
+        }
+        const value = {
+          ...script,
+          id: id ?? newModificationId(),
+          enabled: previous?.enabled ?? true,
+          createdAt: previous?.createdAt ?? now(),
+          updatedAt: now(),
+        };
+        all[value.id] = value;
+        await writeAll(all);
+        return value;
       });
     },
 

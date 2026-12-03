@@ -440,7 +440,7 @@ describe("runOpenAiAgent", () => {
     expect(url).toBe("https://api.example.com/v1/chat/completions");
     expect(init.headers.Authorization).toBe("Bearer secret");
     const body = JSON.parse(init.body);
-    expect(body.tools).toHaveLength(11);
+    expect(body.tools).toHaveLength(12);
     expect(body.messages[0].role).toBe("system");
 
     const second = JSON.parse(fetchFn.mock.calls[1][1].body).messages;

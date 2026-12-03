@@ -183,6 +183,7 @@ export class NativeHost extends EventEmitter {
         if (call.client !== client) continue;
         clearTimeout(call.timer);
         this.pending.delete(id);
+        if (call.tool === "save_javascript") this.#sendExt({ type: MSG.CANCEL_CALL, id });
       }
     });
     onJsonLines(socket, (message) => {
@@ -241,11 +242,12 @@ export class NativeHost extends EventEmitter {
     const call = { type: MSG.CALL, id: hostId, tool, args: args ?? {}, ...(client.lockTabId !== null && { lockTabId: client.lockTabId }) };
     const timer = setTimeout(() => {
       this.pending.delete(hostId);
+      if (tool === "save_javascript") this.#sendExt({ type: MSG.CANCEL_CALL, id: hostId });
       fail(`The browser did not answer ${tool} within ${this.callTimeoutMs / 1000}s.`);
     }, this.callTimeoutMs);
     timer.unref();
     // Registered before sending: the answer may arrive before `#sendExt` returns.
-    this.pending.set(hostId, { client, id, timer });
+    this.pending.set(hostId, { client, id, timer, tool });
     if (!this.#sendExt(call, () => null)) {
       clearTimeout(timer);
       this.pending.delete(hostId);

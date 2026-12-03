@@ -619,7 +619,7 @@ function createPanel({ store }) {
         },
         h("span", { class: "knob" }),
       ),
-      h("div", { class: "mod-text" }, h("span", { class: "mod-title" }, mod.title), mod.request ? h("span", { class: "mod-request" }, mod.request) : null),
+      h("div", { class: "mod-text" }, h("span", { class: "mod-title" }, mod.title), mod.javascript ? h("span", { class: "script-badge", title: "Changes take effect on reload" }, "JavaScript") : null, mod.request ? h("span", { class: "mod-request" }, mod.request) : null),
       confirming
         ? h("button", { type: "button", class: "danger", onClick: () => store.remove(mod.id) }, "Delete?")
         : iconButton("trash", `Delete ${mod.title}`, () => askDelete(mod.id)),

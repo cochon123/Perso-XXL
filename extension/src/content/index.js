@@ -26,6 +26,8 @@ function start() {
       ? new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }))
       : Promise.resolve();
 
+  domReady.then(() => chrome.runtime.sendMessage({ type: RPC.SCRIPT_DOCUMENT }).catch(() => {}));
+
   const hostname = location.hostname;
   store.list({ host: hostname }).then((mods) => engine.setModifications(mods));
   store.watch((mods) => engine.setModifications(mods), { host: hostname });
@@ -57,6 +59,7 @@ function start() {
     },
 
     preview_modification: ({ modification }) => {
+      if (modification?.javascript != null) return errorResult("JavaScript needs site approval before it can run.");
       const checked = validateModification(modification ?? {});
       if (!checked.ok) return errorResult(`Invalid modification: ${formatErrors(checked.errors)}`);
       if (!scopeMatches(checked.value.scope, location.href)) {

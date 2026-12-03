@@ -10,6 +10,7 @@ import { createDispatcher } from "./dispatcher.js";
 import { createHistory } from "./history.js";
 import { createNativeClient } from "./native-client.js";
 import { PANEL_PAGE, createPanelRelay } from "./panel-relay.js";
+import { createSiteScripts } from "./site-scripts.js";
 import { listenForStoreWrites } from "./store-writes.js";
 import { createTabMessenger, isWebUrl } from "./tab-messaging.js";
 
@@ -21,7 +22,8 @@ const CONNECT_WAIT_MS = 1500;
 
 const manifest = chrome.runtime.getManifest();
 const store = createStore();
-const dispatcher = createDispatcher({ browser: chrome, store });
+const scripts = createSiteScripts({ browser: globalThis.browser ?? chrome, store });
+const dispatcher = createDispatcher({ browser: chrome, store, scripts });
 const messenger = createTabMessenger(chrome);
 const panelRelay = createPanelRelay({ tabs: chrome.tabs, panelUrl: chrome.runtime.getURL(PANEL_PAGE) });
 const history = createHistory();
@@ -86,6 +88,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ...helperStatus(),
         }),
       );
+      return true;
+    case RPC.SCRIPT_SETTINGS:
+    case RPC.SCRIPT_APPROVAL:
+      Promise.resolve().then(() =>
+        message.type === RPC.SCRIPT_SETTINGS ? scripts.settingsMessage(message, sender) : scripts.approvalMessage(message, sender),
+      ).then((result) => sendResponse({ result }), (error) => sendResponse({ error: error.message }));
+      return true;
+    case RPC.SCRIPT_DOCUMENT:
+      scripts.runForDocument(sender).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
       return true;
     case RPC.HELPER_RECONNECT:
       reconnectBriefly().then(() => sendResponse(helperStatus()));

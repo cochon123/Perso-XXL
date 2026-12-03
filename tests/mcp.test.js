@@ -146,7 +146,7 @@ describe("mcp over stdio", () => {
     expect((await request("ping")).result).toEqual({});
     const list = await request("tools/list");
     expect(list.result.tools.map((t) => t.name)).toEqual(TOOL_NAMES);
-    expect(list.result.tools).toHaveLength(11);
+    expect(list.result.tools).toHaveLength(12);
   });
 
   it("returns JSON-RPC errors for unknown methods", async () => {

@@ -40,7 +40,7 @@ const argv = new Set(process.argv.slice(2));
 
 const EXPECTED_TOOLS = [
   "list_tabs", "read_page", "find_elements", "get_user_selection", "screenshot", "preview_modification",
-  "clear_preview", "save_modification", "list_modifications", "set_modification_enabled", "delete_modification",
+  "clear_preview", "save_modification", "save_javascript", "list_modifications", "set_modification_enabled", "delete_modification",
 ];
 const EXPECTED_MRBEAST = 5; // channel "MrBeast" cards in fixture.html
 const SCREENSHOT_DIR = await mkdtemp(join(tmpdir(), "pxxl-e2e-firefox-shots-"));
@@ -428,6 +428,12 @@ async function main() {
 
   try {
     await writeProfile(profileDir);
+    if (!argv.has("--skip-scripts")) {
+      // Grant the optional browser permission in this temporary profile. The script approval below is still interactive.
+      await writeFile(join(profileDir, "extension-preferences.json"), JSON.stringify({
+        [EXT_ID]: { permissions: ["userScripts"], origins: [] },
+      }));
+    }
 
     await check("0. `setup` (temp HOME) writes the Firefox-family host manifest and installs the helper", async () => {
       const setupEnv = { ...process.env, ...dirs, HOME: home, CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex") };
@@ -480,10 +486,10 @@ async function main() {
             return `protocol ${r.protocolVersion}, ${r.instructions.length} chars of instructions`;
     });
 
-    await check("3b. tools/list returns the 11 tools", async () => {
+    await check("3b. tools/list returns the 12 tools", async () => {
       const r = await bridge.request("tools/list", {});
       const names = r.tools.map((t) => t.name);
-      expect(names.length === 11, `expected 11 tools, got ${names.length}: ${names.join(", ")}`);
+      expect(names.length === EXPECTED_TOOLS.length, `expected ${EXPECTED_TOOLS.length} tools, got ${names.length}: ${names.join(", ")}`);
       const missing = EXPECTED_TOOLS.filter((n) => !names.includes(n));
       expect(!missing.length, `missing tools: ${missing.join(", ")}`);
       return `${names.length} tools`;
@@ -629,6 +635,57 @@ async function main() {
       await bidi.evalIn(optionsTab, `browser.tabs.query({ url: ${JSON.stringify(`${EXT_ORIGIN}/panel/panel.html`)} }).then(ts => browser.tabs.remove(ts.map(t => t.id)).then(() => "ok"))`);
       return `renders ${text.length} chars of text (first line: "${text.split("\n")[0].slice(0, 60)}")`;
     });
+
+    if (!argv.has("--skip-scripts")) {
+      await check("javascript. MCP approval runs a script with direct network access blocked", async () => {
+        const config = await bidi.json(optionsTab, `browser.runtime.sendMessage({
+          type:"pxxl:script-settings",action:"enable",enabled:true
+        }).then(JSON.stringify)`);
+        expect(config.result?.available, JSON.stringify(config));
+        const proposal = {
+          tabId,
+          title: "Change the player speed",
+          description: "Set a fixture attribute and check the browser blocks direct fetch.",
+          javascript: `document.body.dataset.scriptRan = "true";
+    const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
+    Promise.allSettled(probes).then((results) => {
+      document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
+    });`,
+        };
+        const pending = bridge.call("save_javascript", proposal);
+        const approval = await waitForExtensionPage(bidi, `${EXT_ORIGIN}/scripts/approval.html?request=`);
+        await waitFor(() => bidi.evalIn(approval, `document.querySelector("#behavior").textContent === ${JSON.stringify(proposal.title)}`));
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "JavaScript ran before approval");
+        const { x, y } = await bidi.json(approval, `(() => {
+          const r = document.querySelector('[data-decision="once"]').getBoundingClientRect();
+          return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
+        })()`);
+        await bidi.send("input.performActions", {
+          context: approval,
+          actions: [{
+            type: "pointer", id: "script-approval", parameters: { pointerType: "mouse" },
+            actions: [
+              { type: "pointerMove", x, y, origin: "viewport" },
+              { type: "pointerDown", button: 0 },
+              { type: "pointerUp", button: 0 },
+            ],
+          }],
+        });
+        const result = await pending;
+        expect(!result.isError, textOf(result));
+        const mod = JSON.parse(textOf(await bridge.call("list_modifications", {}))).find((m) => m.title === proposal.title);
+        expect(mod?.scope.origin === new URL(PAGE_URL).origin, JSON.stringify(mod));
+        await bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
+        await waitFor(() => bidi.evalIn(fixtureTab, "document.body.dataset.scriptNetwork"));
+        expect(await bidi.evalIn(fixtureTab, "document.body.dataset.scriptNetwork === 'blocked'"), "User script could make a direct fetch");
+        expect(await bidi.evalIn(fixtureTab, 'fetch("/js-network-probe").then(() => true)'), "the site lost access to its own fetch");
+        expect(!(await bridge.call("set_modification_enabled", { id: mod.id, enabled: false })).isError, "could not turn off the script");
+        await bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "disabled JavaScript ran on reload");
+        await bridge.call("delete_modification", { id: mod.id });
+        return "browser approval required, fetch blocked, disable takes effect on reload";
+      });
+    }
 
     /** Toggles the panel on `context` by sending the same message the toolbar button sends (see background togglePanel). */
     async function togglePanelVia(context, tabIdForPage) {

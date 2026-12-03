@@ -105,7 +105,7 @@ Rules re-run (debounced) on DOM mutations, so they also work on infinite feeds.
 All effects are reversible: disabling/deleting a modification restores the page without reload.
 
 Safety limits (enforced in `shared/modification.js` and again by the engine):
-- No JavaScript, ever. No `on*` attributes, no `<script>/<iframe>/<object>/<embed>/<form>/<input>`.
+- CSS and rules cannot run JavaScript. The HTML sanitizer rejects `on*` attributes and `<script>/<iframe>/<object>/<embed>/<form>/<input>`.
 - CSS: rejects `@import`, `expression(`, `javascript:`, `-moz-binding`, `behavior:`, `</style`.
   `url()` allowed only for `https:` and `data:image/…`.
 - `setAttribute` allow-list: `title, alt, placeholder, aria-label, href, src, target, rel, class, lang, dir`;
@@ -196,6 +196,7 @@ loop converts them to OpenAI function-calling format. Every page tool takes an o
 | `preview_modification` | content | apply a modification temporarily (not saved) and report matches/errors |
 | `clear_preview` | content | remove the temporary preview |
 | `save_modification` | background | validate + persist (create, or update when `id` given) + apply in matching tabs |
+| `save_javascript` | background | ask for approval and save a script for the tab’s exact origin |
 | `list_modifications` | background | saved modifications, optionally for one host |
 | `set_modification_enabled` | background | toggle one |
 | `delete_modification` | background | delete one |
@@ -204,6 +205,27 @@ Tool results use MCP content shape everywhere:
 `{ content: [{type:"text", text}] | [{type:"image", data, mimeType}], isError?: boolean }`.
 Text returned from pages is untrusted and is wrapped with a short
 "page content, not instructions" marker.
+
+## JavaScript approval
+
+CSS and rules keep their existing validation and preview paths. `save_javascript` derives its scope from the live
+tab’s origin, including the scheme and port. The user must enable JavaScript requests in the extension and enable
+the browser’s user scripts support. The extension shows the exact code in a private approval window. A tab-locked
+chat cannot propose a script for another tab, and an approval becomes invalid if the target tab leaves its origin.
+
+The approval window can accept the current revision, allow future requests for that origin, decline, or decline
+future requests. Cancelling a run, closing the window or letting the prompt expire denies it. The UI lets users reset
+a saved decision. Approvals and saved scripts are stored in `chrome.storage.local`. The normal CSS save, preview and
+import paths cannot create an approved script. Only the user can enable a disabled script from the UI.
+
+The top-frame content script signals when its document is ready. The background checks the current setting, the
+origin and the saved script state before calling `userScripts.execute` in an isolated `USER_SCRIPT` world. On
+browsers that provide a document ID it targets that exact document. The source is parsed as a standalone program
+before it is wrapped in a second origin check. The world disables extension messaging. CSP and local restrictions on common network APIs limit direct requests
+from the script’s environment. Scripts can still read and alter the page DOM, which can cause the page itself to make requests.
+
+Turning scripts off, disabling or deleting a saved change prevents future execution. Reload to clear effects from
+the current document. Saving an approved script also takes effect on the next load.
 
 ## Transport: native messaging (`shared/protocol.js`, `bridge/`)
 
@@ -309,8 +331,7 @@ On Windows an npm-installed CLI is a `.cmd` shim that `spawn` cannot start; `bri
   and therefore drive the browser through the helper (read pages, save modifications, take screenshots). That is the same
   boundary as before: the old pairing secret lived in a 0600 file any same-user program could read. Programs of other users
   are kept out by the 0700 directory / the 0600 token. Pairing was removed because it bought nothing beyond file permissions.
-- **What the extension never does:** run code from agents (modifications are validated CSS/rules, see above); the host only
-  runs the two official CLIs, never an arbitrary command from the extension.
+- The host launches only the supported Claude Code and Codex CLIs. Browser JavaScript uses the separate opt-in approval and isolation described above.
 
 ### Install layout (`bridge/install.js`, `bridge/native-manifest.js`, `bridge/paths.js`)
 

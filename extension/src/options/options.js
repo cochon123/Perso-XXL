@@ -181,16 +181,71 @@ async function runTest() {
   list.replaceChildren(...outcome.models.map((m) => el("option", { value: m })));
 }
 
+// ---- JavaScript permissions ---------------------------------------------------------------------
+
+function wireJavaScriptSettings() {
+  const toggle = $("#javascript-enabled");
+  const status = $("#javascript-status");
+  const sites = $("#javascript-sites");
+  const firefox = Boolean(globalThis.browser?.runtime?.getBrowserInfo);
+  const help = firefox
+    ? "Allow the browser’s user scripts permission to run JavaScript."
+    : "Open your browser’s Extensions page, choose Perso XXL → Details, and turn on Allow user scripts. Requires Chrome or Chromium 135 or newer.";
+
+  async function send(action, values = {}) {
+    const reply = await chrome.runtime.sendMessage({ type: RPC.SCRIPT_SETTINGS, action, ...values });
+    if (!reply || reply.error) throw new Error(reply?.error ?? "JavaScript settings did not respond.");
+    return reply.result;
+  }
+
+  async function update(action = "status", values) {
+    try {
+      const config = await send(action, values);
+      toggle.disabled = false;
+      toggle.checked = config.enabled;
+      status.textContent = config.enabled && !config.available ? help : "";
+      sites.replaceChildren(...Object.entries(config.sites).sort(([a], [b]) => a.localeCompare(b)).map(([origin, choice]) =>
+        el(
+          "li", { class: "row" },
+          el("span", {}, `${origin} · ${choice === "always" ? "Always allow requests" : "Decline future requests"}`),
+          el("button", { type: "button", onClick: () => update("forget", { origin }) }, "Ask again"),
+        ),
+      ));
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  toggle.addEventListener("change", async () => {
+    try {
+      if (toggle.checked && firefox && !(await chrome.permissions.request({ permissions: ["userScripts"] }))) {
+        toggle.checked = false;
+        status.textContent = help;
+        return;
+      }
+      await update("enable", { enabled: toggle.checked });
+    } catch (error) {
+      toggle.checked = false;
+      status.textContent = error.message;
+    }
+  });
+  window.addEventListener("focus", () => update());
+  update();
+}
+
 // ---- "Your changes" ----------------------------------------------------------------------------
 
 function groupBySite(mods) {
   const sites = new Map();
-  for (const mod of mods) sites.set(mod.scope.host, [...(sites.get(mod.scope.host) ?? []), mod]);
+  for (const mod of mods) {
+    const site = mod.scope.origin ?? mod.scope.host;
+    sites.set(site, [...(sites.get(site) ?? []), mod]);
+  }
   return [...sites].sort(([a], [b]) => a.localeCompare(b));
 }
 
 function modRow(mod) {
-  const details = el("pre", { hidden: true }, JSON.stringify({ scope: mod.scope, css: mod.css, rules: mod.rules }, null, 2));
+  const details = el("pre", { hidden: true }, mod.javascript ?? JSON.stringify({ scope: mod.scope, css: mod.css, rules: mod.rules }, null, 2));
   const switchBtn = el("button", {
     type: "button",
     class: "switch",
@@ -216,7 +271,7 @@ function modRow(mod) {
     "div",
     { class: `mod${mod.enabled ? "" : " off"}` },
     switchBtn,
-    el("div", { class: "mod-text" }, el("strong", {}, mod.title), mod.request ? el("span", { class: "mod-request" }, mod.request) : null),
+    el("div", { class: "mod-text" }, el("strong", {}, mod.title), mod.javascript ? el("span", { class: "pill" }, "JavaScript") : null, mod.request ? el("span", { class: "mod-request" }, mod.request) : null),
     viewBtn,
     deleteBtn,
     details,
@@ -297,3 +352,5 @@ async function init() {
 }
 
 init();
+
+wireJavaScriptSettings();

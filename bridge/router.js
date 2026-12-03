@@ -11,7 +11,7 @@ import { readOrCreateToken } from "./token.js";
 export const NO_BROWSER_HELP =
   "Perso XXL could not reach your browser. Open your browser with the Perso XXL extension installed. " +
   'If it is installed, run "npx -y github:cochon123/Perso-XXL setup" again, then reload the extension or restart the browser. ' +
-  'If you have not installed the extension yet, get it from https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0.';
+  'If you have not installed the extension yet, get it from https://github.com/cochon123/Perso-XXL/releases/tag/v1.2.0.';
 
 const PINNED_GONE_HELP = "The browser that started this chat is no longer connected. Start a new agent session to select a browser again.";
 const POLL_MS = 400;

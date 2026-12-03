@@ -31,6 +31,7 @@ export const MSG = Object.freeze({
   /** ext -> host: please send the agents list again. host -> ext: `{agents}`. */
   AGENTS: "agents",
   CALL: "call",
+  CANCEL_CALL: "cancel_call",
   RESULT: "result",
   AGENT_RUN: "agent_run",
   AGENT_EVENT: "agent_event",

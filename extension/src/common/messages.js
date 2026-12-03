@@ -39,6 +39,9 @@ export const RPC = Object.freeze({
   /** options → background: try to connect to the helper now, then answer like HELPER_STATUS. */
   HELPER_RECONNECT: "pxxl:helper-reconnect",
   /** panel → background: forget this tab's chat memory. */
+  SCRIPT_SETTINGS: "pxxl:script-settings",
+  SCRIPT_APPROVAL: "pxxl:script-approval",
+  SCRIPT_DOCUMENT: "pxxl:script-document",
   CLEAR_CHAT: "pxxl:clear-chat",
   /** panel → background: open the settings page. */
   OPEN_OPTIONS: "pxxl:open-options",

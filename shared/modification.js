@@ -188,8 +188,8 @@ const globToRegExp = (glob) =>
 function locationOf(url) {
   if (typeof url === "string") {
     try {
-      const { hostname, pathname } = new URL(url);
-      return { hostname, pathname };
+      const { hostname, pathname, origin } = new URL(url);
+      return { hostname, pathname, origin };
     } catch {
       return null;
     }
@@ -201,6 +201,7 @@ function locationOf(url) {
 export function scopeMatches(scope, url) {
   const loc = locationOf(url);
   if (!loc || !isPlainObject(scope) || !hostMatches(scope.host, loc.hostname)) return false;
+  if (scope.origin && scope.origin !== loc.origin) return false;
   if (!Array.isArray(scope.paths) || scope.paths.length === 0) return true;
   const pathname = loc.pathname || "/";
   return scope.paths.some((glob) => typeof glob === "string" && globToRegExp(glob).test(pathname));
