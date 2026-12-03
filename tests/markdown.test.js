@@ -133,6 +133,66 @@ describe("markdown: regressions", () => {
   });
 });
 
+describe("markdown: second review", () => {
+  it("applies the intraword rule to ** and protects dots in filenames and globs", () => {
+    expect(html("foo**bar**baz")).toBe("<p>foo**bar**baz</p>");
+    expect(html("**bold**text")).toBe("<p>**bold**text</p>");
+    expect(html("file.*assets*.js")).toBe("<p>file.*assets*.js</p>");
+    expect(html("It is *done*. Really **done**.")).toBe("<p>It is <em>done</em>. Really <strong>done</strong>.</p>");
+  });
+
+  it("keeps a mismatched closer literal so it cannot block the real one", () => {
+    expect(html("**Retry now!*, then reopen.**")).toBe("<p><strong>Retry now!*, then reopen.</strong></p>");
+    expect(html("a* b")).toBe("<p>a* b</p>");
+  });
+
+  it("closes a fence only on a line at least as wide as the opener", () => {
+    expect(html("````markdown\n```js\nx\n```\n````\nafter")).toBe(
+      "<pre><code>```js\nx\n```</code></pre><p>after</p>",
+    );
+    expect(html("````\n```\nx")).toBe("<p>````<br>```<br>x</p>"); // nothing wide enough closes it
+    expect(html("```\na\n`````")).toBe("<pre><code>a</code></pre>"); // a wider closer is fine
+  });
+
+  it("accepts tabs after list markers, keeping the start number and the { exception", () => {
+    const box = document.createElement("div");
+    box.append(markdownToDom("3.\tRestart\n4.\tOpen"));
+    expect(box.querySelector("ol").start).toBe(3);
+    expect(box.querySelectorAll("li").length).toBe(2);
+    expect(html("-\tx")).toBe("<ul><li>x</li></ul>");
+    expect(html("*\t{ color: red; }")).toBe("<p>*\t{ color: red; }</p>");
+  });
+});
+
+describe("markdown: work grows linearly", () => {
+  const steps = (text) => {
+    const stats = {};
+    parseMarkdown(text, stats);
+    return stats.steps;
+  };
+  const N = 20_000;
+  const inputs = {
+    "unmatched [": (n) => "[a ".repeat(n),
+    "nested [ with a far ]": (n) => "[".repeat(n) + "](" + "a".repeat(n),
+    "unmatched ]": (n) => "a] ".repeat(n),
+    "unmatched backticks": (n) => "`a ".repeat(n),
+    "unmatched *name": (n) => "*name ".repeat(n),
+    "stars": (n) => "*".repeat(n),
+    "unclosed fences": (n) => "```a\n".repeat(n),
+    "wide opener, narrow closers": (n) => "````a\n```\n".repeat(n),
+    "heading spaces": (n) => `# a${" ".repeat(n)}b`,
+  };
+  for (const [name, make] of Object.entries(inputs)) {
+    it(`${name}: doubling the input roughly doubles the steps`, () => {
+      const small = steps(make(N));
+      const big = steps(make(2 * N));
+      expect(small).toBeGreaterThan(0);
+      expect(big / small).toBeLessThan(2.5); // quadratic work would give ~4
+      expect(big).toBeLessThan(40 * 2 * N);
+    });
+  }
+});
+
 describe("markdown: performance (100 KB adversarial inputs)", () => {
   const KB100 = 100_000;
   const repeat = (unit) => unit.repeat(Math.ceil(KB100 / unit.length));

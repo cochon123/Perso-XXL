@@ -20,9 +20,9 @@ const MAX_NESTING = 6; // open emphasis levels; deeper openers stay literal, whi
 /**
  * One left-to-right pass over a line. Code spans are cut out first (their text is never read as emphasis), `*`/`_`
  * runs become opener/closer candidates by flanking rules, and a closer only ever looks at the innermost open frame,
- * so nothing is rescanned.
+ * so nothing is rescanned. `tick(n)` reports the characters looked at, so tests can check the work stays linear.
  */
-function parseInline(s) {
+function parseInline(s, tick) {
   const stack = [{ marker: "", children: [] }];
   const add = (node) => {
     const { children } = stack.at(-1);
@@ -38,10 +38,12 @@ function parseInline(s) {
 
   for (let i = 0; i < s.length; ) {
     const ch = s[i];
+    tick(1);
     let next = i + 1; // where scanning resumes; > i + 1 only when this step consumed text
 
     if (ch === "`" && !noMoreBackticks) {
       const end = s.indexOf("`", i + 1);
+      tick((end === -1 ? s.length : end) - i);
       if (end === -1) noMoreBackticks = true;
       else {
         if (i > textStart) addText(s.slice(textStart, i));
@@ -53,10 +55,12 @@ function parseInline(s) {
     } else if (ch === "[") {
       if (link.close < i) {
         const close = s.indexOf("]", i + 1);
+        tick((close === -1 ? s.length : close) - i);
         link = { close: close === -1 ? Infinity : close, end: -1 };
         if (close !== -1 && s[close + 1] === "(") {
           let end = close + 2;
           while (end < s.length && !" \t()".includes(s[end])) end++;
+          tick(end - close);
           if (s[end] === ")" && end > close + 2) link.end = end;
         }
       }
@@ -69,8 +73,9 @@ function parseInline(s) {
     } else if (ch === "*" || ch === "_") {
       let n = 1;
       while (s[i + n] === ch) n++;
+      tick(n);
       if (i > textStart) addText(s.slice(textStart, i));
-      emphasis(ch, n, s[i - 1], s[i + n]);
+      emphasis(ch, n, s[i - 1], s[i + n], s[i + n + 1]);
       next = textStart = i + n;
     }
     i = next;
@@ -84,43 +89,47 @@ function parseInline(s) {
   }
   return stack[0].children;
 
-  function emphasis(ch, n, prev, next) {
+  function emphasis(ch, n, prev, next, after) {
     const marker = ch.repeat(n);
     // Runs of three or more, and markers touching "/" (paths, URLs like /_assets_/), stay literal.
     if (n > 2 || prev === "/" || next === "/") return addText(marker);
-    let canOpen = !isSpace(next);
-    let canClose = !isSpace(prev);
-    if (ch === "*") {
-      if (next === ".") canOpen = false; // globs: *.js
-      if (prev === ".") canClose = false;
-    }
-    if (ch === "_" || n === 1) {
-      // Not inside words, so snake_case and 2*3*4 stay as written.
-      if (isWord(prev)) canOpen = false;
-      if (isWord(next)) canClose = false;
-    }
+    // An opener follows a space or an opening bracket/quote and precedes text: never inside a word, and not
+    // next to a "." (file.*x*.js, *.js). A closer follows text and is not followed by a word character or by
+    // ".word" (*done*. closes, *x*.js does not).
+    const canOpen = !isSpace(next) && next !== "." && (isSpace(prev) || "([{\"'".includes(prev));
+    const canClose = !isSpace(prev) && !isWord(next) && !(next === "." && isWord(after));
     const frame = stack.at(-1);
     if (canClose && frame.marker === marker) {
       stack.pop();
       add({ type: n === 2 ? "strong" : "em", children: frame.children });
-    } else if (canOpen && stack.length <= MAX_NESTING) stack.push({ marker, children: [] });
-    else addText(marker);
+    } else if (canOpen && !canClose && stack.length <= MAX_NESTING) stack.push({ marker, children: [] });
+    else addText(marker); // including a closer that matches nothing: it must not start a frame
   }
 }
 
 /** Inline content for several lines, with a break between lines. */
-function parseLines(lines) {
+function parseLines(lines, tick) {
   const out = [];
   lines.forEach((line, n) => {
     if (n) out.push({ type: "br" });
-    for (const node of parseInline(line)) out.push(node); // not push(...): huge lines would overflow the stack
+    for (const node of parseInline(line, tick)) out.push(node); // not push(...): huge lines would overflow the stack
   });
   return out;
 }
 
-const isFenceOpen = (line) => line.length - line.trimStart().length <= 3 && line.trimStart().startsWith("```");
-const isFenceClose = (line) => /^`{3,}$/.test(line.trim());
-const ITEM = /^ {0,3}([-*]|\d{1,9}\.) +(\S.*)$/;
+/** Width of a fence opener line (3+ backticks, indented at most 3), or 0. */
+function fenceOpenWidth(line) {
+  const t = line.trimStart();
+  if (line.length - t.length > 3) return 0;
+  let n = 0;
+  while (t[n] === "`") n++;
+  return n >= 3 ? n : 0;
+}
+
+/** Width of a fence closer line (only backticks and whitespace), or 0. */
+const fenceCloseWidth = (line) => (/^`{3,}$/.test(line.trim()) ? line.trim().length : 0);
+
+const ITEM = /^ {0,3}([-*]|\d{1,9}\.)[ \t]+(\S.*)$/;
 
 /** The text of an "# heading" line (1-6 hashes, then a space), or null. Closing hashes need a space before them. */
 function headingText(line) {
@@ -136,29 +145,34 @@ function headingText(line) {
   return text || null;
 }
 
-export function parseMarkdown(text) {
+/** `stats`, when given, receives `steps`: characters and lines examined (lets tests check the work is linear). */
+export function parseMarkdown(text, stats) {
+  const tick = stats ? (n) => (stats.steps += n) : () => {};
+  if (stats) stats.steps = 0;
   const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
   const blocks = [];
   let para = [];
-  let fencesExhausted = false; // a scan that found no closing fence means no later one exists either
+  // widest[i]: the widest closing fence on lines i.., so an opener nothing can close is rejected without scanning.
+  const widest = new Array(lines.length + 1).fill(0);
+  for (let i = lines.length - 1; i >= 0; i--) widest[i] = Math.max(widest[i + 1], fenceCloseWidth(lines[i]));
+  tick(lines.length);
   const flush = () => {
-    if (para.length) blocks.push({ type: "paragraph", children: parseLines(para) });
+    if (para.length) blocks.push({ type: "paragraph", children: parseLines(para, tick) });
     para = [];
   };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
 
-    if (!fencesExhausted && isFenceOpen(line)) {
+    const width = fenceOpenWidth(line);
+    if (width && widest[i + 1] >= width) {
       let close = i + 1;
-      while (close < lines.length && !isFenceClose(lines[close])) close++;
-      if (close < lines.length) {
-        flush();
-        blocks.push({ type: "code", text: lines.slice(i + 1, close).join("\n") });
-        i = close;
-        continue;
-      }
-      fencesExhausted = true; // this one stays literal text
+      while (fenceCloseWidth(lines[close]) < width) close++; // one exists; the lines scanned are consumed
+      tick(close - i);
+      flush();
+      blocks.push({ type: "code", text: lines.slice(i + 1, close).join("\n") });
+      i = close;
+      continue;
     }
 
     if (!line.trim()) {
@@ -169,7 +183,7 @@ export function parseMarkdown(text) {
     const heading = headingText(line);
     if (heading) {
       flush();
-      blocks.push({ type: "heading", children: parseInline(heading) });
+      blocks.push({ type: "heading", children: parseInline(heading, tick) });
       continue;
     }
 
@@ -178,7 +192,7 @@ export function parseMarkdown(text) {
     if (item && !(item[1].length === 1 && item[2].startsWith("{"))) {
       flush();
       const ordered = item[1].length > 1;
-      const content = parseInline(item[2]);
+      const content = parseInline(item[2], tick);
       const last = blocks.at(-1);
       if (last?.type === "list" && last.ordered === ordered) last.items.push(content);
       else blocks.push({ type: "list", ordered, start: ordered ? parseInt(item[1], 10) : 1, items: [content] });
