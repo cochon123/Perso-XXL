@@ -79,7 +79,8 @@
       if (loop.paused) { choice = 'play'; inView = true; } else { choice = 'pause'; }
       syncLoop(); syncToggle();
     });
-    reduceListeners.push(function (on) { if (on) choice = null; syncLoop(); });
+    // Reduced motion cancels an explicit Play, but never an explicit pause: only a Play click clears a pause.
+    reduceListeners.push(function (on) { if (on && choice === 'play') choice = null; syncLoop(); });
     if (hasIO) {
       new IntersectionObserver(function (es) {
         inView = es[es.length - 1].isIntersecting;
@@ -95,6 +96,8 @@
       var p = demo.play(); if (p && p.catch) p.catch(function () {});
       demo.focus();
     });
+    // Only now is the replacement UI wired up, so only now is the native player hidden (see styles.css).
+    slot.classList.add('video-ready');
   }
 
   /* Before/after demo */

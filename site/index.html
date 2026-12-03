@@ -438,7 +438,8 @@
           </li>
           <li>
             <h3>Zen</h3>
-            <p>Same temporary steps as Firefox. For a permanent install on Zen, Firefox Developer Edition or Nightly, set <code>xpinstall.signatures.required</code> to <code>false</code> in <code>about:config</code>, then install the Firefox zip or <code>.xpi</code>. Then ask your agent to set up Perso XXL, or use the panel with your API key.</p>
+            <p><strong>Safer default:</strong> the same temporary steps as Firefox (<code>about:debugging</code> → <em>Load Temporary Add-on</em>). It disappears on restart, and nothing else about your browser changes.</p>
+            <p><strong>Permanent, if you accept the trade-off:</strong> there is no signed build yet, so on Zen, Firefox Developer Edition or Nightly you can set <code>xpinstall.signatures.required</code> to <code>false</code> in <code>about:config</code> and install the Firefox zip or <code>.xpi</code>. This turns off signature checks for <em>every</em> add-on in that browser profile, so only do it in a profile you're comfortable with.</p>
           </li>
         </ul>
       </div>

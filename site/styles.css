@@ -135,9 +135,9 @@ p { text-wrap: pretty; }
 .video video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
 .video video[hidden] { display: none; }
 .video__loop, .video__pp { display: none; }
-.js #demo-video { display: none; }
-.js .video__loop { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
-.js .video__pp { position: absolute; top: 12px; right: 12px; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .85); background: rgba(15, 10, 13, .72); color: #fff; cursor: pointer; backdrop-filter: blur(4px); }
+.video.video-ready #demo-video { display: none; }
+.video.video-ready .video__loop { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+.video.video-ready .video__pp { position: absolute; top: 12px; right: 12px; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .85); background: rgba(15, 10, 13, .72); color: #fff; cursor: pointer; backdrop-filter: blur(4px); }
 .video__pp[hidden] { display: none !important; }
 .video__pp:hover { background: rgba(15, 10, 13, .9); }
 .video__pp:focus-visible { outline: 3px solid var(--pink); outline-offset: 2px; }
@@ -390,3 +390,4 @@ p { text-wrap: pretty; }
 }
 .video__bar[hidden] { display: none; }
 .video__play[hidden] { display: none; }
+.cards p + p { margin-top: 12px; }
