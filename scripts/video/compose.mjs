@@ -117,10 +117,8 @@ if (!flag("--reuse-pieces") || !existsSync(pan.file)) composeScene({ bg: bg.full
 // 5. the agent in a terminal, next to the live browser
 const agentSegments = [
   seg(0.2, 1.8, 1.6 / 2.4),
-  seg(1.8, 3.4, 2),
-  seg(3.4, 10.1),
-  seg(10.1, 12.5, 3),
-  seg(12.5, A["agent:end"] + 2.0),
+  seg(1.8, 3.0, 2), // the CLI starting up
+  seg(3.0, A["agent:end"] + 2.0),
 ];
 const agentClip = makeClip(agent, agentSegments, f("agent.mp4"), clipOpts);
 const ag = addPiece("agent", agentClip.duration, f("piece-agent.mp4"));
@@ -162,7 +160,7 @@ items.push({ type: "hero", t0: 1.6, t1: HOOK_DUR, html: 'Just <span class="p">de
 const pr = (src) => T(prob, probClip.toOut(src));
 items.push(mk(T(prob, 0.1), T(prob, prob.dur - 0.05), 'Every site is full of clutter <b class="p">you can\'t control</b>'));
 const callouts = [
-  { src: problem.marks["visit:cookie"] + 0.7, text: "Cookie wall", x: 215, y: 764 },
+  { src: problem.marks["visit:cookie"] + 0.7, text: "Cookie wall", x: 612, y: 925, dir: "right" },
   { src: problem.marks["visit:popup"] + 0.7, text: "Popup", x: 780, y: 690 },
   { src: problem.marks["visit:banner"] + 0.7, text: "Ad banner", x: 1470, y: 628, dir: "right" },
   { src: problem.marks["visit:shorts"] + 0.7, text: "Shorts shelf", x: 1400, y: 424, dir: "right" },
@@ -179,12 +177,12 @@ seq([
   mk(T(pan, 0.15), ppt("A:type-start", -0.1), 'Press <b class="p">Alt+Shift+P</b> on any site'),
   mk(ppt("A:type-start"), ppt("A:send", -0.1), 'Say what you want, <b class="p">in plain words</b>'),
   mk(ppt("A:send"), ppt("A:done", 0.35), 'It reads the page, previews, checks a screenshot… and <b class="p">saves</b>'),
-  mk(ppt("A:done", 0.4), ppt("B:start", 0.1), 'Ads gone. Dark theme on. <b class="p">Done.</b>'),
+  mk(ppt("A:done", 0.4), ppt("B:start", 0.1), 'Ads, popup and cookie bar gone. Dark theme on. <b class="p">Done.</b>'),
   mk(ppt("B:start", 0.2), ppt("B:picked", 0.3), 'Or point at things: <b class="p">numbered outlines</b>'),
   mk(ppt("B:picked", 0.4), ppt("B:send", 0.0), 'Then just say “<b class="p">these</b>”'),
   mk(ppt("B:send", 0.05), ppt("B:done", 1.7), 'It knows exactly which elements you meant'),
   mk(ppt("C:start", 0.05), ppt("C:send", 0.1), 'Paste a <b class="p">screenshot</b> of what annoys you'),
-  mk(ppt("C:send", 0.15), ppt("C:done", 1.5), 'Popup gone. Same panel, same one-line request.'),
+  mk(ppt("C:send", 0.15), ppt("C:done", 1.5), 'Chat bubble gone. Same panel, same one-line request.'),
   mk(ppt("D:start", 0.08), ppt("D:off", -0.1), 'Every change lives under <b class="p">This page</b>'),
   mk(ppt("D:off", -0.05), ppt("D:on", -0.1), 'One click turns it <b class="p">off</b>…'),
   mk(ppt("D:on", -0.05), ppt("E:start", -0.1), '…and <b class="p">back on</b>'),
@@ -281,7 +279,11 @@ const dip = (t) => items.push({ type: "card", kind: "dip", t0: t - 0.16, t1: t +
 dip(hook.start + hook.dur);
 dip(ag.start);
 
-const spec = { items, total: TOTAL };
+const LOOP_FADE = 0.8;
+const loopStart = ppt("A:type-start", -0.4);
+const loopEnd = ppt("A:done", 0.9);
+const posterAt = ppt("C:done", 1.2);
+const spec = { items, total: TOTAL, markers: { loopStart, loopEnd, posterAt } };
 await writeFile(join(BUILD, "spec.json"), JSON.stringify({ ...spec, pieces }, null, 1));
 await writeFile(join(OUT, "spec.json"), JSON.stringify({ ...spec, pieces }, null, 1));
 
@@ -294,3 +296,15 @@ if (!flag("--reuse-overlay") || !existsSync(join(overlayDir, "f00000.png"))) {
 const outFile = join(OUT, "perso-xxl-demo.mp4");
 ff(["-i", f("base.mp4"), "-framerate", String(FPS), "-i", join(overlayDir, "f%05d.png"), "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto,scale=out_range=tv:out_color_matrix=bt709,format=yuv420p[v]", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-map", "[v]", "-t", TOTAL.toFixed(3), "-r", String(FPS), "-c:v", "libx264", "-preset", "slow", "-crf", "21", "-maxrate", "3.2M", "-bufsize", "6M", "-profile:v", "high", "-movflags", "+faststart", outFile]);
 console.log("wrote", outFile);
+
+// ------------------------------------------------------------------ loop (crossfaded seam) and poster, cut from the final video
+{
+  const L = loopEnd - loopStart, F = LOOP_FADE;
+  const common = ["-an", "-r", String(FPS)];
+  const fc = `[0:v]scale=1280:720:flags=lanczos,split=3[a][b][c];[a]trim=start=0:end=${F},setpts=PTS-STARTPTS[head];[b]trim=start=${L}:end=${L + F},setpts=PTS-STARTPTS[tail];[c]trim=start=${F}:end=${L},setpts=PTS-STARTPTS[body];[tail][head]xfade=transition=fade:duration=${F}:offset=0[x];[x][body]concat=n=2:v=1:a=0,format=yuv420p[v]`;
+  const input = ["-ss", loopStart.toFixed(3), "-t", (L + F).toFixed(3), "-i", outFile];
+  ff([...input, "-filter_complex", fc, "-map", "[v]", ...common, "-c:v", "libx264", "-preset", "slow", "-crf", "25", "-movflags", "+faststart", join(OUT, "perso-xxl-loop.mp4")]);
+  ff([...input, "-filter_complex", fc, "-map", "[v]", ...common, "-c:v", "libvpx-vp9", "-crf", "36", "-b:v", "0", "-row-mt", "1", join(OUT, "perso-xxl-loop.webm")]);
+  ff(["-ss", posterAt.toFixed(3), "-i", outFile, "-frames:v", "1", "-q:v", "2", join(OUT, "perso-xxl-demo-poster.jpg")]);
+  console.log(`loop ${loopStart.toFixed(2)}-${loopEnd.toFixed(2)} (${L.toFixed(2)} s), poster at ${posterAt.toFixed(2)} s`);
+}

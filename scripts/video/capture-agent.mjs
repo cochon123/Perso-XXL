@@ -11,7 +11,7 @@ import { createInterface } from "node:readline";
 import { sleep } from "./lib/cdp.mjs";
 import { createStage } from "./lib/stage.mjs";
 
-export const AGENT_PROMPT = "My Lumeo tab is a mess. Hide the Shorts shelf, every sponsored card and banner, and the cookie bar. Save it.";
+export const AGENT_PROMPT = "My Lumeo tab is a mess. Hide the Shorts shelf, every sponsored card and banner, the promo bar, the cookie bar, the newsletter popup and the support chat bubble. Save it.";
 const MODEL = "claude-haiku-5-5";
 
 const stage = await createStage();

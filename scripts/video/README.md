@@ -23,7 +23,7 @@ Layout: `lib/` (CDP, session, human-like pointer/typing, screencast recorder, ff
 `demo/lumeo.html` (fictional cluttered video site), `overlay/` (captions, cards, terminal replay as HTML),
 `sheet.sh` (contact sheets for review).
 
-The loop and poster are cut from the final video:
+The loop (crossfaded seam) and poster are cut automatically by `compose.mjs`; manual equivalents:
 
 ```sh
 ffmpeg -ss 14.2 -t 13.5 -i perso-xxl-demo.mp4 -an -vf scale=1280:720,format=yuv420p -c:v libx264 -crf 25 -movflags +faststart perso-xxl-loop.mp4

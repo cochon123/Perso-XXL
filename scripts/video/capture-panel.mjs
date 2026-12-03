@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { sleep } from "./lib/cdp.mjs";
 import { createStage } from "./lib/stage.mjs";
 
-const PROMPT_A = "Hide the ads, Shorts and cookie banner, and make the site dark with a pink accent.";
+const PROMPT_A = "Hide the ads, Shorts, cookie banner and the newsletter popup, and make the site dark with a pink accent.";
 const PROMPT_B = "Hide every video from these channels.";
-const PROMPT_C = "Remove this popup.";
+const PROMPT_C = "Remove this chat bubble.";
 
 const stage = await createStage();
 const { page, human, session } = stage;
@@ -97,7 +97,7 @@ try {
   // --- C: paste a screenshot of the thing that annoys you
   stage.mark("C:start");
   await page.eval(`window.scrollTo(0, 0)`);
-  const r = JSON.parse(await page.eval(`(() => { const r = document.querySelector('#newsletter').getBoundingClientRect(); return JSON.stringify({ x: r.x, y: r.y, width: r.width, height: r.height }); })()`));
+  const r = JSON.parse(await page.eval(`(() => { const r = document.querySelector('#support-chat').getBoundingClientRect(); return JSON.stringify({ x: r.x, y: r.y, width: r.width, height: r.height }); })()`));
   const shot = await page.send("Page.captureScreenshot", { format: "png", clip: { x: r.x - 6, y: r.y - 6, width: r.width + 12, height: r.height + 12, scale: 1 } });
   await stage.clickPanel("textarea.input");
   await sleep(300);

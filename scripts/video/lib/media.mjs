@@ -6,6 +6,8 @@ import { renderClip } from "./clip.mjs";
 import { WORK } from "./stage.mjs";
 
 export const FPS = 30;
+/** The recorded page has a 16px gutter right of the chat panel (1152px viewport); zoomed crops stop at the panel edge. */
+const GUTTER = (1152 - 16) / 1152;
 export const W = 1920;
 export const H = 1080;
 /** Where the recorded browser sits on the 1920x1080 canvas. */
@@ -70,7 +72,7 @@ export function composeScene({ bg, clip, box, dur, zoom, out }) {
     const Z = interpExpr(ks.map((k) => ({ t: k.t, v: k.z })), tv);
     const CX = interpExpr(ks.map((k) => ({ t: k.t, v: k.cx })), tv);
     const CY = interpExpr(ks.map((k) => ({ t: k.t, v: k.cy })), tv);
-    chain = `[1:v]scale=${w * 2}:${h * 2}:flags=bicubic,zoompan=z='${Z}':x='clip((${CX})*iw-iw/zoom/2,0,iw-iw/zoom)':y='clip((${CY})*ih-ih/zoom/2,0,ih-ih/zoom)':d=1:s=${w}x${h}:fps=${FPS}[c]`;
+    chain = `[1:v]scale=${w * 2}:${h * 2}:flags=bicubic,zoompan=z='${Z}':x='clip((${CX})*iw-iw/zoom/2,0,max(0,iw*${GUTTER}-iw/zoom))':y='clip((${CY})*ih-ih/zoom/2,0,ih-ih/zoom)':d=1:s=${w}x${h}:fps=${FPS}[c]`;
   } else {
     chain = `[1:v]scale=${w}:${h}:flags=lanczos[c]`;
   }
