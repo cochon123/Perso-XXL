@@ -223,6 +223,56 @@ button {
   background: var(--surface);
 }
 
+/* Rendered markdown: block elements carry the structure, so newlines are not preserved here (the parser emits <br>). */
+.bubble.markdown {
+  white-space: normal;
+}
+
+.bubble.markdown > :first-child {
+  margin-top: 0;
+}
+
+.bubble.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.bubble.markdown p,
+.bubble.markdown ul,
+.bubble.markdown ol,
+.bubble.markdown pre {
+  margin: 0 0 8px;
+}
+
+.bubble.markdown ul,
+.bubble.markdown ol {
+  padding-left: 20px;
+}
+
+.bubble.markdown code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+  white-space: pre-wrap; /* keep the spaces the model wrote */
+}
+
+.bubble.markdown pre {
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--bg);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.bubble.markdown pre code {
+  padding: 0;
+  background: none;
+  font-size: 12px;
+  white-space: inherit;
+}
+
 .bubble.error {
   align-self: flex-start;
   background: #2b0f16;
