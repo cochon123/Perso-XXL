@@ -10,6 +10,7 @@ const APPROVAL_MS = 50_000;
 const MAX_SCRIPT_CHARS = 20_000;
 const WORLD_PREFIX = "perso-xxl-";
 const TAB_LOOKUP_MS = 3000;
+const MODIFICATIONS_KEY = "modifications";
 const WORLD_CSP = "default-src 'none'; connect-src 'none'; script-src 'none'";
 const REGISTRATION_PREFIX = "pxxl-script-";
 const DECISIONS = new Set(["once", "always", "deny", "never"]);
@@ -141,6 +142,9 @@ export function createSiteScripts({
   let notBefore = 0;
   let retryTimer = null;
   let retrying = null;
+  // A full reconcile is owed until one has succeeded: at startup, after any failure (including a failed read of the
+  // marker, which leaves no revision to record it against) and after a change we did not make ourselves.
+  let fullOwed = true;
 
   /**
    * Reconciles the browser's registrations with storage. Must run inside a queue task (the store calls it as its
@@ -153,25 +157,53 @@ export function createSiteScripts({
     let revision = null;
     try {
       const owed = await intent.read();
-      if (onlyIfDirty && !owed.dirty) return { ok: true };
+      if (onlyIfDirty && !owed.dirty && !fullOwed) return { ok: true };
       revision = owed.revision;
       if (!api()) {
-        // Without the API there is nothing to reconcile, unless a revocation is still owed: then say so.
-        if (!owed.dirty) return { ok: true };
+        // Without the API there is nothing to reconcile, and a missing marker (or a full reconcile still owed) is
+        // not something to tell the user about: it stays owed, in memory and in storage, until the API is back.
+        if (!owed.dirty || owed.missing) return { ok: true };
         throw new Error("The browser has not allowed user scripts, so changes cannot be applied yet.");
       }
       await reconcile();
       failures = 0;
       notBefore = 0;
       await intent.settle(revision, { dirty: false });
+      fullOwed = false;
       return { ok: true };
     } catch (error) {
       const message = error?.message ?? String(error);
       console.warn("Perso XXL could not update user scripts:", message);
+      // Whatever went wrong, even if nothing could be recorded, a full reconcile is still owed.
+      fullOwed = true;
       failures += 1;
       notBefore = Date.now() + Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (failures - 1));
       if (revision !== null) await intent.settle(revision, { dirty: true, message }).catch(() => {});
       return { ok: false, message };
+    }
+  }
+
+  // Storage changed under us (`storage.local.clear()`, another context): the cached marker and what the browser
+  // registered can no longer be trusted. Drop the cache and queue a full reconcile. Our own writes are ignored.
+  browser.storage?.onChanged?.addListener?.((changes, areaName) => {
+    if (areaName !== "local" || ![MODIFICATIONS_KEY, SETTINGS_KEY, "javascriptSync"].some((key) => key in changes)) return;
+    if (intent.isEcho(changes)) return;
+    intent.invalidate();
+    fullOwed = true;
+    notBefore = 0;
+    queue.run(() => reconcileHeld()).catch(() => {});
+  });
+
+  /**
+   * Whether the browser really lets us use user scripts right now. Chrome keeps the methods when its "Allow user
+   * scripts" switch is off but rejects every call, so the methods existing proves nothing: make a cheap call.
+   */
+  async function accessible() {
+    try {
+      await api()?.getScripts();
+      return Boolean(api());
+    } catch {
+      return false;
     }
   }
 
@@ -203,7 +235,7 @@ export function createSiteScripts({
   async function syncStatus() {
     try {
       const current = await intent.read();
-      return current.dirty ? { pending: true, message: current.message } : { pending: false };
+      return current.dirty && !current.missing ? { pending: true, message: current.message } : { pending: false };
     } catch {
       return { pending: false };
     }
@@ -362,7 +394,7 @@ export function createSiteScripts({
 
   async function save({ tab, id, signal, ...input }) {
     if (!(await settings()).enabled) throw new Error("JavaScript is off. Ask the user to enable it in Perso XXL settings.");
-    if (!api()) throw new Error("This browser has not allowed user scripts. See JavaScript in Perso XXL settings.");
+    if (!(await accessible())) throw new Error("This browser has not allowed user scripts. See JavaScript in Perso XXL settings.");
     const script = validateScript(input, tab.url);
     const origin = script.scope.origin;
     // A new script has no id. Anything else must be a real id of a JavaScript change of this site (storage checks again).
@@ -385,16 +417,18 @@ export function createSiteScripts({
       }
       if (decision === "never" || decision === "deny" || signal?.aborted) throw new Error("JavaScript was not approved.");
       // Commit: one queue task in the store. `precommit` rechecks everything and is the last thing awaited before the
-      // single write that stores the script together with its marker; the site policy is written right after.
-      const stillAllowed = (latest) =>
-        latest.enabled && latest.sites[origin] !== "never" && !signal?.aborted && api() &&
+      // single write, which stores the script, its marker and (for "always on this site") the site decision together.
+      const allowed = (latest, reachable) =>
+        reachable && latest.enabled && latest.sites[origin] !== "never" && api() &&
         !(policy === "always" && latest.sites[origin] !== "always");
-      if (!stillAllowed(await settings())) throw new Error("JavaScript permission changed. Ask again.");
+      if (!allowed(await settings(), await accessible())) throw new Error("JavaScript permission changed. Ask again.");
+      if (signal?.aborted) throw new Error("JavaScript was not approved.");
       // Everything precommit awaits comes first and everything it checks is synchronous at the end, so nothing can
       // interleave between its last check and the write: that is the point of no return. A cancellation arriving
-      // later cannot stop the save.
+      // later cannot stop the save. What it returns is stored in that same write.
       const precommit = async () => {
         const latest = await settings();
+        const reachable = await accessible();
         // The tab lookup is the last await, and bounded.
         let timer;
         const current = await Promise.race([
@@ -402,20 +436,14 @@ export function createSiteScripts({
           new Promise((resolve) => { timer = setTimeout(() => resolve(null), TAB_LOOKUP_MS); }),
         ]);
         clearTimeout(timer);
-        if (!stillAllowed(latest)) throw new Error("JavaScript permission changed. Ask again.");
+        if (!allowed(latest, reachable)) throw new Error("JavaScript permission changed. Ask again.");
         if (signal?.aborted) throw new Error("JavaScript was not approved.");
         if (siteOf(current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
+        return decision === "always" && latest.sites[origin] === undefined
+          ? { [SETTINGS_KEY]: { ...latest, sites: { ...latest.sites, [origin]: "always" } } }
+          : {};
       };
-      // Remembering "always" does not change which scripts are registered, so it needs no marker. It is still
-      // written inside the same queue task, so no other policy change can interleave.
-      const postcommit = async () => {
-        if (decision !== "always") return;
-        try {
-          const stored = await settings();
-          if (stored.sites[origin] === undefined) await area.set({ [SETTINGS_KEY]: { ...stored, sites: { ...stored.sites, [origin]: "always" } } });
-        } catch {}
-      };
-      return await store.saveScript(script, id, { precommit, postcommit });
+      return await store.saveScript(script, id, { precommit });
     } finally {
       release();
     }

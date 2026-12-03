@@ -252,8 +252,18 @@ Concurrency model (`common/script-intent.js`, `background/site-scripts.js`, `com
   a page load, and the settings page regaining focus. Retries are coalesced into one, check dirty inside the queue, and
   back off exponentially (1 s doubling to a 30 s cap). `status` only reads. Writes that do not change which scripts
   should be registered, such as a CSS save, never wait for any of this.
+- Changes we did not make ourselves (`storage.local.clear()`, another context) are caught by a `storage.onChanged`
+  listener. An event that is not the echo of one of our own writes drops the cached marker and queues a full reconcile.
+  A missing marker counts as dirty, never as clean: without the API it stays owed and unreported, and with the API a full
+  reconcile runs and writes the marker. A full reconcile is also owed in memory from startup and after any failure,
+  including a failed read of the marker, and only a successful full reconcile clears that. Imports go through the same
+  queue as every store write.
+- Access is probed, not assumed: Chrome keeps the `userScripts` methods when its "Allow user scripts" switch is off but
+  rejects every call, so a cheap `getScripts()` runs before an approval is shown and again inside the commit, before the
+  final tab lookup.
 - The approval commit is one store task: `precommit` (settings read, then the bounded tab lookup as the last await, then
-  synchronous checks of permission, cancellation and origin) is immediately followed by the single write. That is the
+  synchronous checks of permission, access, cancellation and origin) is immediately followed by the single write, which
+  stores the script, its marker and, for "always on this site", the site decision together (all or nothing). That is the
   point of no return; a cancellation after it cannot undo the save.
 - Tool results and UI texts for disable and delete say whether the browser has applied the change or only saved it.
 

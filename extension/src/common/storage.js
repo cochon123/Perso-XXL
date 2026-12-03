@@ -56,9 +56,9 @@ export function createStore({
   const writeAll = async (all, { precommit } = {}) => {
     const touchesScripts = scriptSignature(all) !== signatures.get(all);
     const marker = touchesScripts && intent ? await intent.next() : null;
-    await precommit?.();
-    if (intent) await intent.write({ [MODIFICATIONS]: all }, marker);
-    else await area.set({ [MODIFICATIONS]: all });
+    const extra = (await precommit?.()) ?? {};
+    if (intent) await intent.write({ [MODIFICATIONS]: all, ...extra }, marker);
+    else await area.set({ [MODIFICATIONS]: all, ...extra });
     if (touchesScripts) await afterWrite?.();
   };
 
@@ -122,9 +122,9 @@ export function createStore({
      * Called by the background only after validating the site and obtaining approval. `id` (omitted for a new
      * script) must name an existing JavaScript modification of the same origin; that is checked here, inside the
      * write, so nothing can change between the check and the write. `precommit` runs inside the write too, as the
-     * last thing before it, and throws to refuse. `postcommit` runs afterwards in the same queue task.
+     * last thing before it, and throws to refuse. What it returns (storage entries) is written in that same write.
      */
-    saveScript(script, id, { precommit, postcommit } = {}) {
+    saveScript(script, id, { precommit } = {}) {
       return exclusive(async () => {
         const all = await readAll();
         let previous = null;
@@ -146,7 +146,6 @@ export function createStore({
         all[newId] = value;
         // The last chance to back out is `precommit`, immediately followed by the one write: the point of no return.
         await writeAll(all, { precommit });
-        await postcommit?.(value);
         return value;
       });
     },

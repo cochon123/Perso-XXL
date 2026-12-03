@@ -67,6 +67,8 @@ function fakeUserScripts() {
  */
 function setup({ slowStore } = {}) {
   const data = {};
+  const listeners = [];
+  const announce = (changes) => listeners.forEach((listener) => listener(structuredClone(changes), "local"));
   const faults = { failSet: 0, failGet: null, failGetCount: 0, holdGet: null, holdSet: null, sets: [] };
   const area = {
     get: async (key) => {
@@ -84,12 +86,20 @@ function setup({ slowStore } = {}) {
         faults.failSet -= 1;
         throw new Error("storage write failed");
       }
+      const changes = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { oldValue: data[key], newValue: structuredClone(value) }]));
       Object.assign(data, structuredClone(values));
+      announce(changes); // delivered before the write is acknowledged, like the browser does
+    },
+    /** What `chrome.storage.local.clear()` does: another party, not our queue. */
+    clear: async () => {
+      const changes = Object.fromEntries(Object.keys(data).map((key) => [key, { oldValue: data[key] }]));
+      for (const key of Object.keys(data)) delete data[key];
+      announce(changes);
     },
   };
   const browser = {
     runtime: { id: "test-extension", getURL: (path) => `moz-extension://test-extension/${path}` },
-    storage: { local: area },
+    storage: { local: area, onChanged: { addListener: (listener) => listeners.push(listener) } },
     tabs: { get: vi.fn(async (id) => ({ id, url: FIRST })) },
     windows: {
       create: vi.fn(async () => ({ id: 2 })),
@@ -125,7 +135,7 @@ function setup({ slowStore } = {}) {
     return mod;
   };
   const ids = () => [...browser.userScripts.registered.keys()].sort();
-  return { service, store: baseStore, browser, data, faults, restart, configure, propose, choose, install, ids };
+  return { service, store: baseStore, browser, data, area, faults, restart, configure, propose, choose, install, ids };
 }
 
 describe("JavaScript approval", () => {
@@ -623,7 +633,7 @@ describe("revocation that the browser refuses", () => {
   it("tells the agent when a saved script could not be registered yet", async () => {
     const { browser, service, store, configure } = setup();
     await configure();
-    browser.userScripts.state.off = true;
+    browser.userScripts.register.mockRejectedValue(new Error("refused"));
     const dispatcher = createDispatcher({ browser, store, scripts: service, delay: async () => {} });
     const call = dispatcher.run("save_javascript", { tabId: 1, ...input }, {});
     await vi.waitFor(() => expect(browser.windows.create).toHaveBeenCalled());
@@ -851,15 +861,23 @@ describe("one queue, one revision: intent changes and reconciles never interleav
 
   it("checks cancellation after the (possibly slow) marker preparation, and stores script and marker in one write", async () => {
     const gate = deferred();
-    const { browser, data, faults, store, propose, choose, service } = setup();
+    const { browser, data, faults, store, propose, choose } = setup();
     data.javascriptPermissions = { enabled: true, sites: {} }; // no earlier write: the intent record is read cold
     const abort = new AbortController();
+    let held = false;
+    faults.holdGet = (key) => {
+      if (key !== "javascriptSync") return undefined;
+      held = true;
+      return gate.promise;
+    };
     const saving = propose({ signal: abort.signal });
-    faults.holdGet = (key) => (key === "javascriptSync" ? gate.promise : undefined);
     await choose("once");
-    abort.abort(); // cancelled while the commit is still preparing its marker
+    // The commit has passed every early check and is inside the store's write, waiting for its marker.
+    await vi.waitFor(() => expect(held).toBe(true));
+    abort.abort();
     gate.resolve();
-    await expect(saving).rejects.toThrow(/not approved|permission changed/);
+    // Only the final check, made after the marker was prepared, can refuse with this message.
+    await expect(saving).rejects.toThrow(/^JavaScript was not approved\.$/);
     expect(await store.list()).toEqual([]);
     expect(faults.sets.some((values) => "modifications" in values)).toBe(false);
     // Uncancelled, the script and its marker land in one write.
@@ -871,7 +889,6 @@ describe("one queue, one revision: intent changes and reconciles never interleav
     const writes = faults.sets.filter((values) => "modifications" in values);
     expect(writes).toHaveLength(1);
     expect(writes[0].javascriptSync).toMatchObject({ dirty: true });
-    expect(service).toBeTruthy();
   });
 
   it("keeps the queue usable after a failed read: the next retry succeeds", async () => {
@@ -896,5 +913,134 @@ describe("one queue, one revision: intent changes and reconciles never interleav
       // The shared queue still runs store writes too.
       expect((await baseStore.setEnabled(mod.id, true)).enabled).toBe(true);
     });
+  });
+});
+
+describe("storage changes we did not make, and unreliable access", () => {
+  const withDate = async (task) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await task((ms = 120_000) => vi.setSystemTime(Date.now() + ms));
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it("removes approved code when storage is cleared behind our back, even though the cached marker was clean", async () => {
+    const { browser, area, ids, data, install, configure, service } = setup();
+    await configure();
+    await install();
+    expect(ids()).toHaveLength(1);
+    expect(data.javascriptSync.dirty).toBe(false);
+    await area.clear(); // storage.local.clear(), a reset or an import from elsewhere
+    await vi.waitFor(() => expect(ids()).toEqual([]));
+    await vi.waitFor(() => expect(data.javascriptSync).toMatchObject({ dirty: false }));
+    expect(browser.userScripts.registered.size).toBe(0);
+    expect(await service.syncStatus()).toEqual({ pending: false });
+  });
+
+  it("ignores the echo of its own writes", async () => {
+    const { browser, install, configure, store } = setup();
+    await configure();
+    const mod = await install();
+    await store.setEnabled(mod.id, true);
+    const calls = browser.userScripts.getScripts.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls);
+  });
+
+  it("treats a missing marker as dirty: with no API it stays owed, with the API it reconciles", async () => {
+    await withDate(async (later) => {
+      const { browser, ids, install, configure, data, restart } = setup();
+      await configure();
+      await install();
+      for (const key of Object.keys(data)) delete data[key]; // cleared with nobody listening (browser was closed)
+      const real = browser.userScripts;
+      browser.userScripts = undefined;
+      const { service: cold } = restart();
+      expect(await cold.sync()).toEqual({ ok: true });
+      expect(data.javascriptSync).toBeUndefined(); // not recorded as clean
+      expect(await cold.syncStatus()).toEqual({ pending: false }); // and not something to nag the user about
+      browser.userScripts = real;
+      later();
+      expect((await cold.retry()).ok).toBe(true);
+      expect(ids()).toEqual([]);
+      expect(data.javascriptSync).toMatchObject({ dirty: false });
+    });
+  });
+
+  it("keeps a full reconcile owed after a failed first read of the marker", async () => {
+    await withDate(async (later) => {
+      const { browser, ids, install, configure, faults, restart } = setup();
+      await configure();
+      await install();
+      // An orphan the clean marker knows nothing about.
+      browser.userScripts.registered.set(PREFIX + "mod_orphan", { id: PREFIX + "mod_orphan", matches: ["https://example.test/*"], js: [{ code: "1;" }] });
+      const { service: cold } = restart();
+      faults.failGet = "javascriptSync";
+      faults.failGetCount = 1;
+      expect((await cold.sync()).ok).toBe(false);
+      later();
+      expect((await cold.retry()).ok).toBe(true); // the marker reads clean, but the full reconcile was still owed
+      expect(ids().some((id) => id.endsWith("mod_orphan"))).toBe(false);
+      expect(ids()).toHaveLength(1);
+      // Once it succeeded, retries are quiet again.
+      const calls = browser.userScripts.getScripts.mock.calls.length;
+      later();
+      await cold.retry();
+      expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls);
+    });
+  });
+
+  it("does not prompt when the browser has the methods but rejects every call", async () => {
+    const { browser, configure, propose, store } = setup();
+    await configure();
+    browser.userScripts.state.off = true;
+    await expect(propose()).rejects.toThrow(/not allowed user scripts/);
+    expect(browser.windows.create).not.toHaveBeenCalled();
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("probes access again right before the final tab lookup", async () => {
+    const { browser, configure, propose, choose, store } = setup();
+    await configure();
+    const before = browser.userScripts.getScripts.mock.calls.length;
+    const real = browser.userScripts.getScripts.getMockImplementation();
+    // The first two probes (before asking, after the answer) pass; the one inside the commit finds access gone.
+    browser.userScripts.getScripts.mockImplementation(async (...args) => {
+      if (browser.userScripts.getScripts.mock.calls.length >= before + 3) throw new Error("access revoked");
+      return real(...args);
+    });
+    const saving = propose();
+    await choose("once");
+    await expect(saving).rejects.toThrow(/permission changed/);
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("stores \"always on this site\" in the same write as the script, or not at all", async () => {
+    const { faults, data, propose, choose, configure, store } = setup();
+    await configure();
+    faults.failSet = 0;
+    const saving = propose();
+    await choose("always");
+    await saving;
+    const writes = faults.sets.filter((values) => "modifications" in values);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].javascriptPermissions.sites[FIRST]).toBe("always");
+    expect(writes[0].javascriptSync.dirty).toBe(true);
+    expect(data.javascriptPermissions.sites[FIRST]).toBe("always");
+
+    // A failing write loses both: the user is asked again next time instead of silently getting a one-time approval.
+    await configure({ action: "forget", origin: FIRST });
+    const { browser, faults: faults2, propose: propose2, choose: choose2, configure: configure2, data: data2, store: store2 } = setup();
+    await configure2();
+    const failing = propose2();
+    await vi.waitFor(() => expect(browser.windows.create).toHaveBeenCalled());
+    faults2.failSet = 1;
+    await choose2("always");
+    await expect(failing).rejects.toThrow(/write failed/);
+    expect(data2.javascriptPermissions.sites[FIRST]).toBeUndefined();
+    expect(await store2.list()).toEqual([]);
+    expect(store).toBeTruthy();
   });
 });

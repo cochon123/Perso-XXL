@@ -20,9 +20,12 @@ export function createQueue() {
   };
 }
 
+// A missing marker (never written, or storage was cleared) is dirty, never clean: nothing says the browser's
+// registrations match storage. `missing` lets callers tell it apart from a recorded failure.
 const normalize = (stored) => {
-  const dirty = Boolean(stored?.dirty ?? stored?.pending);
-  return { dirty, pending: dirty, revision: Number.isInteger(stored?.revision) ? stored.revision : 0, message: stored?.message ?? "" };
+  const missing = stored === undefined || stored === null;
+  const dirty = missing || Boolean(stored.dirty ?? stored.pending);
+  return { dirty, pending: dirty, missing, revision: Number.isInteger(stored?.revision) ? stored.revision : 0, message: stored?.message ?? "" };
 };
 
 /**
@@ -34,11 +37,14 @@ const normalize = (stored) => {
  *   next caller re-reads storage instead of trusting a state that never became durable.
  * - A reconcile remembers the revision it started from and `settle` clears dirty only if that is still the
  *   stored revision.
+ * - Anything that changes the record or the data it describes from outside (`storage.local.clear()`, another
+ *   context) is noticed through `invalidate`, which drops the copy; `isEcho` tells our own writes apart.
  * Callers run inside the shared queue, so reads and writes of this record do not interleave.
  */
 export function createIntentState({ area }) {
   let cache; // undefined: unknown, read storage on next use
   let epoch = 0; // bumped whenever the cache is replaced or dropped, so a slow read cannot resurrect old data
+  const echoes = new Set(); // what our writes stored, until storage has announced (or stopped announcing) them
 
   async function read() {
     if (cache !== undefined) return cache;
@@ -56,17 +62,45 @@ export function createIntentState({ area }) {
 
   /** One `area.set` with `entries` and, when given, `marker`. */
   async function write(entries, marker) {
+    const values = marker ? { ...entries, [SYNC_KEY]: marker } : entries;
+    const echo = JSON.stringify(values);
+    echoes.add(echo);
     try {
-      await area.set(marker ? { ...entries, [SYNC_KEY]: marker } : entries);
+      await area.set(values);
     } catch (error) {
+      echoes.delete(echo);
       epoch += 1;
       cache = undefined;
       throw error;
+    } finally {
+      // The change event of this write is delivered around its acknowledgement; forget it shortly after.
+      setTimeout(() => echoes.delete(echo), 0);
     }
     if (marker) {
       epoch += 1;
       cache = marker;
     }
+  }
+
+  /** Drops the in-memory copy: the next read goes to storage. */
+  function invalidate() {
+    epoch += 1;
+    cache = undefined;
+  }
+
+  /**
+   * Whether a storage change event (`{key: {newValue}}`) is the announcement of a write of ours: every key it
+   * reports has exactly the value we wrote. A clear, or another context's write, never matches.
+   */
+  function isEcho(changes) {
+    for (const echo of echoes) {
+      const written = JSON.parse(echo);
+      if (Object.entries(changes).every(([key, change]) => key in written && JSON.stringify(change?.newValue) === JSON.stringify(written[key]))) {
+        echoes.delete(echo);
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Records the result of a reconcile that started at `revision`. No-op (false) when the intent moved on. */
@@ -79,5 +113,5 @@ export function createIntentState({ area }) {
     return true;
   }
 
-  return { read, next, write, settle };
+  return { read, next, write, settle, invalidate, isEcho };
 }
