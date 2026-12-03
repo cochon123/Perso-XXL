@@ -2,7 +2,8 @@
 import { readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { sleep, waitFor } from "./cdp.mjs";
 import { createHuman } from "./human.mjs";
 import { startRecording } from "./recorder.mjs";
@@ -11,7 +12,8 @@ import { createSession, startDemoServer } from "./session.mjs";
 export const VIEWPORT = { width: 1152, height: 648 };
 export const DSF = 1.4;
 export const WORK = process.env.PXXL_VIDEO_WORK ?? join(homedir(), ".cache", "pxxl-video-work");
-const ENV_FILE = process.env.PXXL_ENV_FILE ?? "/home/cochon/Documents/Project/Perso-XXL/.env";
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../../..");
+const ENV_FILE = process.env.PXXL_ENV_FILE ?? join(REPO_ROOT, ".env");
 
 /** The OpenRouter key, read from the .env file. Never printed or logged. */
 export function readOpenRouterKey() {

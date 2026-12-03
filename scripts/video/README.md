@@ -4,7 +4,7 @@ Re-renders the Perso XXL demo video from real recordings of the real extension. 
 
 Requirements: Node 20+, ffmpeg (libx264, libvpx-vp9), the Playwright Chromium at
 `~/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome` (override with `PXXL_CHROME`), the local `claude` CLI,
-and an OpenRouter key in `PXXL_ENV_FILE` (default `/home/cochon/Documents/Project/Perso-XXL/.env`, line `OPENROUTER_API_KEY=`).
+and an OpenRouter key in `PXXL_ENV_FILE` (default: `.env` at the repo root, line `OPENROUTER_API_KEY=`).
 The key is only written into a throwaway browser profile and is never printed.
 
 ```sh
