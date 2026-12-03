@@ -1,7 +1,24 @@
 # Perso XXL landing page
 
-A fully static site (HTML, CSS, JS, images). It has no build step, no API keys and makes no network calls
-besides the Google Font and the pinned GSAP CDN scripts. The "demo" is scripted and uses the bundled pictures.
+A fully static site: `index.html`, `styles.css`, `main.js`, the logo and the pictures in `pictures/`.
+No build step, no API keys, no analytics. The only network requests are one Google Fonts stylesheet
+(Bricolage Grotesque and Chewy) and, if present, the product video from `media/`. No JavaScript libraries.
 
-- Preview: `npx serve site` or `python3 -m http.server -d site`
+The demos (before/after, terminal, undo list) are scripted and use the bundled pictures. They never call a model.
+
+- Preview: `python3 -m http.server -d site 8000`, then open http://localhost:8000
 - Deploy: copy the `site/` folder to any static host.
+
+## Product video slot
+
+`index.html` references `media/perso-xxl-demo.mp4` with the poster `media/perso-xxl-demo-poster.jpg`
+(the files are not part of this folder until the video exists). The video element starts hidden and a
+"coming soon" card built from the existing pictures is shown instead. `main.js` loads the video metadata when
+the slot approaches the viewport and swaps in the player only if the file really loads. If the file is missing
+or fails, the card stays. To publish the video, add the two files to `site/media/`.
+
+## Optional JavaScript section
+
+The section about opt-in JavaScript approval is one block in `index.html`, between the comments
+`JS-SECTION:START` and `JS-SECTION:END`. Delete that block (and the "JS section" rules at the end of the
+X
