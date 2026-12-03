@@ -233,21 +233,29 @@ rejected) and the wrapped result is parsed too before the approval opens. Local 
 direct requests from the script's environment. Scripts can still read and alter the page DOM, which can cause the page
 itself to make requests.
 
-`sync()` is the one serialized function that brings registrations in line with storage: it unregisters orphans, disabled
-and deleted scripts (and everything while JavaScript is off) and registers or updates the rest. Removals never depend on
-adding code, and code is only added or changed in a world that `configureWorld` accepted. The store awaits `sync()` inside
-a write only when that write changes which scripts should be registered, so a CSS save never fails (or gets retried into a
-duplicate) because of a script problem. `sync()` itself never rejects. Registration intent changes (save, enable, disable,
-delete, the global toggle, a site policy change) first persist a dirty marker (`javascriptSync: {dirty, pending, message}`
-in `chrome.storage.local`), and only a successful reconcile against the real `getScripts()` result clears it. If the
-browser refuses (for example Chrome's "Allow user scripts" switch is off and `getScripts()` rejects) or the API is absent in
-a fresh context after a restart, the marker stays set, is shown in the panel's "This page" tab and on the settings page
-(which follows it live), and is retried on every background wake-up: startup, the 30 s reconnect alarm, tab activation and
-load-complete events, a content script reporting a page load, and the settings page regaining focus. Retries are coalesced
-into one, recheck the marker at the front of the serialized queue, and back off exponentially (1 s doubling to a 30 s cap).
-A world's configuration is only reset when no registration that actually exists (read after the unregister attempt) uses
-it, so a script whose removal failed keeps its restrictive CSP. Tool results and UI texts for disable and delete say
-whether the browser has applied the change or only saved it.
+Concurrency model (`common/script-intent.js`, `background/site-scripts.js`, `common/storage.js`):
+- One queue is the only serialization point. Every intent change (script save, enable, disable, delete, the global
+  toggle, a site policy change) and every reconcile (startup, retry, alarm, tab events, and the one that follows each
+  intent change inside the same task) is a task in it. The store and the scripts subsystem share that queue. A task that
+  fails rejects only its own caller; the queue itself keeps running.
+- Intent is a revision plus a dirty marker (`javascriptSync: {dirty, pending, revision, message}`). A change to intent is
+  one `storage.local.set` that carries the change and the marker with the next revision and `dirty: true`; it is never
+  stored without its marker. A reconcile remembers the revision it started from and clears dirty only if that is still
+  the stored revision.
+- The in-memory copy of the marker is replaced only after storage acknowledged the write. If a write fails the copy is
+  dropped, and the next caller re-reads storage.
+- `reconcile` removes first, adds or changes code only in a world `configureWorld` accepted, and resets a world only when
+  no registration that really exists (read after the unregister attempt) uses it. It never throws: when the browser
+  refuses (for example Chrome's "Allow user scripts" is off and `getScripts()` rejects) or the API is absent, dirty stays
+  set, the message says why, the panel and settings page show it (the settings page follows it live), and retries run on
+  every background wake-up: startup, the 30 s alarm, tab activation and load-complete events, a content script reporting
+  a page load, and the settings page regaining focus. Retries are coalesced into one, check dirty inside the queue, and
+  back off exponentially (1 s doubling to a 30 s cap). `status` only reads. Writes that do not change which scripts
+  should be registered, such as a CSS save, never wait for any of this.
+- The approval commit is one store task: `precommit` (settings read, then the bounded tab lookup as the last await, then
+  synchronous checks of permission, cancellation and origin) is immediately followed by the single write. That is the
+  point of no return; a cancellation after it cannot undo the save.
+- Tool results and UI texts for disable and delete say whether the browser has applied the change or only saved it.
 
 Residual window: while the browser refuses, a registration that could not be removed stays live inside the browser.
 Nothing inside the user script world can safely check "am I still current" (messaging is off and the page could forge any
@@ -259,10 +267,9 @@ already running on an open page keeps running until that page is reloaded. Savin
 the next load. Saved entries with a malformed id (from an older version) are never registered but can still be deleted
 from the settings page.
 
-The approval prompt keeps its single slot until the script and policy are committed; policy changes and that commit
-share one queue. The commit rechecks the toggle, the site policy, cancellation and the tab's current origin inside the
-storage write, immediately before it (`saveScript`'s `precommit`). That is the point of no return: a cancellation that
-arrives after it cannot undo the save, and the result is simply dropped. An MCP `notifications/cancelled` reaches the
+The approval prompt keeps its single slot until the script is committed, so a second prompt cannot record a decision
+while an older one is still committing; the commit rechecks the toggle and the site policy, so an older approval never
+overwrites a newer "decline". An MCP `notifications/cancelled` reaches the
 browser as `cancel_call` and denies a pending approval. Both hops negotiate the `cancel` feature: the MCP process announces
 it in its IPC hello and the helper announces it to the MCP side and to the extension. `save_javascript` is refused unless
 both hops support it (the MCP side refuses through an old helper, the helper refuses an old MCP process, the extension

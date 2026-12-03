@@ -924,8 +924,8 @@ async function main() {
         const owed = await observe();
         expect(owed.dirty === true && owed.registered === null, `the failed revocation should be owed while the switch is off: ${JSON.stringify(owed)}`);
         await setUserScriptsAccess(true);
-        const stillLive = await observe();
-        expect(stillLive.registered?.length === 1, `the old registration should come back with the switch: ${JSON.stringify(stillLive)}`);
+        // Recovery can be fast, so nothing is asserted about the moment in between: only that, with the switch back
+        // on, the state eventually becomes clean with the registration gone.
         // Nothing woke the background when the switch came back: only its own wake-ups (30 s alarm, tab events) can repair it.
         await waitFor(async () => {
           const now = await observe();

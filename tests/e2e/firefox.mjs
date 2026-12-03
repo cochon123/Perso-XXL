@@ -217,10 +217,11 @@ class Bidi {
   }
 
   /** Runs `expression` in the top-level realm of `context` and returns its JSON-stringified value. */
-  async evalIn(context, expression) {
+  async evalIn(context, expression, { userActivation = false } = {}) {
     const r = await this.send("script.evaluate", {
       expression,
       target: { context },
+      ...(userActivation && { userActivation }),
       awaitPromise: true,
       resultOwnership: "none",
       serializationOptions: { maxObjectDepth: 0 },
@@ -233,8 +234,8 @@ class Bidi {
   }
 
   /** JSON-valued evaluation: the expression must return a string holding JSON. */
-  async json(context, expression) {
-    const s = await this.evalIn(context, expression);
+  async json(context, expression, options) {
+    const s = await this.evalIn(context, expression, options);
     return JSON.parse(s);
   }
 
@@ -695,6 +696,20 @@ async function main() {
         const runs = await dataset("scriptRuns");
         expect(runs === "1", `expected exactly one run, got ${runs}`);
 
+        // The same host on another port is another origin. Firefox cannot match a port in a registration, so the
+        // script is injected there and its own origin guard has to stop it.
+        const other = await startFixture();
+        try {
+          const otherTab = await openTab(bidi, other.url);
+          await waitForFixture(bidi, otherTab);
+          await sleep(2000);
+          expect(!(await bidi.evalIn(otherTab, "!!document.body.dataset.scriptRan")), "the script ran on the same host at another port");
+          await bidi.send("browsingContext.close", { context: otherTab });
+        } finally {
+          other.server.close();
+        }
+        await bidi.send("browsingContext.activate", { context: fixtureTab });
+
         // A second approved script on the same origin does not see the first one's globals: one world per script.
         const second = await proposeAndApprove({
           tabId,
@@ -727,6 +742,34 @@ async function main() {
         await sleep(1500);
         expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "deleted JavaScript ran on reload");
         return "approval required, fetch blocked, once per load, one world per script; disable and delete stop it on the next load";
+      });
+
+      await check("javascript. revoking the user-scripts permission keeps the revocation owed and says so", async () => {
+        const mod = await proposeAndApprove({ tabId, title: "Revoked with the permission", description: "Checks that a revocation survives a lost permission.", javascript: `document.body.dataset.probeRan = "true";` });
+        await reload();
+        await waitFor(() => dataset("probeRan"));
+        const observe = () => bidi.json(optionsTab, `(async () => {
+          const stored = (await browser.storage.local.get("javascriptSync")).javascriptSync;
+          return JSON.stringify({ dirty: stored?.dirty === true, api: typeof browser.userScripts?.getScripts === "function" });
+        })()`);
+        expect((await bidi.json(optionsTab, `browser.permissions.remove({permissions:["userScripts"]}).then(JSON.stringify)`)) === true, "could not revoke the permission");
+        // Without the permission the browser drops the registrations and the API is gone from a new context.
+        const off = await bridge.call("set_modification_enabled", { id: mod.id, enabled: false });
+        expect(!off.isError, textOf(off));
+        expect(/not applied it yet/.test(textOf(off)), `the reply should say the change is only saved: ${textOf(off)}`);
+        const owed = await observe();
+        expect(owed.dirty === true && owed.api === false, `the revocation should be owed while the permission is gone: ${JSON.stringify(owed)}`);
+        await reload();
+        await sleep(1500);
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.probeRan")), "the script ran without the permission");
+        // The settings page tells the user (read-only status: it does not try to repair anything).
+        const status = await bidi.json(optionsTab, `browser.runtime.sendMessage({type:"pxxl:script-settings",action:"status"}).then(JSON.stringify)`);
+        expect(status.result?.sync?.pending === true && status.result?.available === false, `settings should show the owed revocation: ${JSON.stringify(status)}`);
+        // Granting the permission again needs a real user prompt that BiDi cannot answer, so the repair after it is
+        // covered by the unit tests and the Chromium e2e. The delete is also only "saved" until then.
+        const gone = await bridge.call("delete_modification", { id: mod.id });
+        expect(/not applied it yet/.test(textOf(gone)), `delete should say it is only saved: ${textOf(gone)}`);
+        return "revocation stays owed and is reported (saved, not applied) while the permission is gone; no run without the permission";
       });
     }
 

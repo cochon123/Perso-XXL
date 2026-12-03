@@ -4,6 +4,7 @@
 import { AGENT_PORT, RPC } from "../common/messages.js";
 import { sanitizeImages } from "../../../shared/images.js";
 import { isConfigured } from "../common/providers.js";
+import { createQueue, createIntentState } from "../common/script-intent.js";
 import { createStore } from "../common/storage.js";
 import { createAgentRunner } from "./agent-runner.js";
 import { createDispatcher } from "./dispatcher.js";
@@ -21,10 +22,13 @@ const RECONNECT_PERIOD_MINUTES = 0.5;
 const CONNECT_WAIT_MS = 1500;
 
 const manifest = chrome.runtime.getManifest();
-// Browser-registered user scripts follow storage: every write to modifications waits for `scripts.sync()`.
+// Browser-registered user scripts follow storage. One queue serializes every change to them and every reconcile;
+// the store and the scripts subsystem share it and the intent record (see common/script-intent.js).
+const queue = createQueue();
+const intent = createIntentState({ area: chrome.storage.local });
 let scripts;
-const store = createStore({ beforeWrite: () => scripts.markDirty(), afterWrite: () => scripts.sync() });
-scripts = createSiteScripts({ browser: globalThis.browser ?? chrome, store });
+const store = createStore({ queue, intent, afterWrite: () => scripts.reconcileHeld() });
+scripts = createSiteScripts({ browser: globalThis.browser ?? chrome, store, queue, intent });
 const dispatcher = createDispatcher({ browser: chrome, store, scripts });
 const messenger = createTabMessenger(chrome);
 const panelRelay = createPanelRelay({ tabs: chrome.tabs, panelUrl: chrome.runtime.getURL(PANEL_PAGE) });

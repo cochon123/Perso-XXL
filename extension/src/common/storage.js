@@ -3,6 +3,7 @@
 
 import { hostMatches, isModificationId, newModificationId, validateModification } from "../../../shared/modification.js";
 import { RPC } from "./messages.js";
+import { createQueue } from "./script-intent.js";
 
 const MODIFICATIONS = "modifications";
 const SETTINGS = "settings";
@@ -31,16 +32,14 @@ export function createStore({
   area = globalThis.chrome?.storage?.local,
   onChanged = globalThis.chrome?.storage?.onChanged,
   now = Date.now,
-  beforeWrite,
+  // The background shares one queue and the intent record with the scripts subsystem (see script-intent.js), so
+  // writes that change registered scripts and reconciles never interleave. Without them the store runs alone.
+  queue = createQueue(),
+  intent = null,
   afterWrite,
 } = {}) {
   // Read-modify-write cycles on the modifications object must not interleave.
-  let queue = Promise.resolve();
-  const exclusive = (task) => {
-    const run = queue.then(task);
-    queue = run.catch(() => {});
-    return run;
-  };
+  const exclusive = (task) => queue.run(task);
   // What the browser's registered scripts are built from: any change to it needs a registration sync.
   const scriptSignature = (all) =>
     JSON.stringify(Object.entries(all).filter(([, mod]) => typeof mod?.javascript === "string").map(([id, mod]) => [id, mod.enabled, mod.javascript, mod.scope?.origin]));
@@ -50,14 +49,16 @@ export function createStore({
     signatures.set(all, scriptSignature(all));
     return all;
   };
-  // `afterWrite` (the background keeps browser script registrations in step with storage) is awaited inside the
-  // same exclusive section, but only for writes that change which scripts should be registered: a CSS save must
-  // never fail, or be retried into a duplicate, because of a script problem. `afterWrite` reports its own failures.
-  const writeAll = async (all) => {
+  // A write that changes which scripts should be registered carries the intent marker in the same `area.set`
+  // (never one without the other) and then runs `afterWrite` (the reconcile) inside the same queue task. Other
+  // writes, such as a CSS save, never wait for or fail because of the scripts. `precommit`, when given, is the last
+  // thing awaited before the write: nothing else runs between its last check and the `area.set` call.
+  const writeAll = async (all, { precommit } = {}) => {
     const touchesScripts = scriptSignature(all) !== signatures.get(all);
-    // The background records that registrations are out of date before the data changes, so a crash cannot lose it.
-    if (touchesScripts) await beforeWrite?.();
-    await area.set({ [MODIFICATIONS]: all });
+    const marker = touchesScripts && intent ? await intent.next() : null;
+    await precommit?.();
+    if (intent) await intent.write({ [MODIFICATIONS]: all }, marker);
+    else await area.set({ [MODIFICATIONS]: all });
     if (touchesScripts) await afterWrite?.();
   };
 
@@ -120,10 +121,10 @@ export function createStore({
     /**
      * Called by the background only after validating the site and obtaining approval. `id` (omitted for a new
      * script) must name an existing JavaScript modification of the same origin; that is checked here, inside the
-     * write, so nothing can change between the check and the write. `precommit` runs inside the write too, just
-     * before it, and throws to refuse.
+     * write, so nothing can change between the check and the write. `precommit` runs inside the write too, as the
+     * last thing before it, and throws to refuse. `postcommit` runs afterwards in the same queue task.
      */
-    saveScript(script, id, { precommit } = {}) {
+    saveScript(script, id, { precommit, postcommit } = {}) {
       return exclusive(async () => {
         const all = await readAll();
         let previous = null;
@@ -133,9 +134,6 @@ export function createStore({
             throw new Error("The saved JavaScript change was removed or changed before approval.");
           }
         }
-        // Last chance to back out (cancellation, the tab left the site). The check is synchronous at its end and
-        // the write starts right after it: that is the point of no return.
-        await precommit?.();
         let newId = id;
         if (id === undefined) do newId = newModificationId(); while (Object.hasOwn(all, newId));
         const value = {
@@ -146,7 +144,9 @@ export function createStore({
           updatedAt: now(),
         };
         all[newId] = value;
-        await writeAll(all);
+        // The last chance to back out is `precommit`, immediately followed by the one write: the point of no return.
+        await writeAll(all, { precommit });
+        await postcommit?.(value);
         return value;
       });
     },

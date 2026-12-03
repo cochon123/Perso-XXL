@@ -1,5 +1,6 @@
 import { parse } from "acorn";
 import { isModificationId } from "../../../shared/modification.js";
+import { createIntentState, createQueue } from "../common/script-intent.js";
 
 export const SCRIPT_APPROVAL_PAGE = "scripts/approval.html";
 export const SCRIPT_SETTINGS_PAGE = "options/options.html";
@@ -9,7 +10,6 @@ const APPROVAL_MS = 50_000;
 const MAX_SCRIPT_CHARS = 20_000;
 const WORLD_PREFIX = "perso-xxl-";
 const TAB_LOOKUP_MS = 3000;
-const SYNC_KEY = "javascriptSync";
 const WORLD_CSP = "default-src 'none'; connect-src 'none'; script-src 'none'";
 const REGISTRATION_PREFIX = "pxxl-script-";
 const DECISIONS = new Set(["once", "always", "deny", "never"]);
@@ -85,17 +85,25 @@ ${script.javascript}
 }`;
 }
 
-export function createSiteScripts({ browser, store, area = browser.storage.local, approvalMs = APPROVAL_MS }) {
+/**
+ * Concurrency model (see docs/ARCHITECTURE.md):
+ * - `queue` is the only serialization point. Everything that changes registration intent (a script save, enable,
+ *   disable, delete, the global toggle, a site policy change) and every reconcile (startup, retry, alarms, tab
+ *   events, the one that follows each intent change) runs as a task in it. The store takes the same queue.
+ * - `intent` holds a revision and a dirty marker. An intent change is written in the same `storage.local.set` as the
+ *   marker; a reconcile clears dirty only if the revision it started from is still the stored one.
+ * - The in-memory copy of the marker is replaced only after storage acknowledged the write, and dropped when it fails.
+ * - Tasks in the queue never throw out of a reconcile: failures stay dirty and are retried with backoff.
+ */
+export function createSiteScripts({
+  browser,
+  store,
+  area = browser.storage.local,
+  queue = createQueue(),
+  intent = createIntentState({ area }),
+  approvalMs = APPROVAL_MS,
+}) {
   let prompt = null;
-  // Policy changes and the commit of an approved script share this one queue, so they cannot interleave.
-  let serial = Promise.resolve();
-  const exclusive = (task) => {
-    const run = serial.then(task);
-    serial = run.catch(() => {});
-    return run;
-  };
-  // Registrations in the browser follow storage through `sync`, one change at a time.
-  let syncing = Promise.resolve();
 
   function api() {
     try {
@@ -112,44 +120,19 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
     return { enabled: stored?.enabled === true, sites: stored?.sites ?? {} };
   }
 
-  async function writeSettings(update) {
-    const current = await settings();
-    update(current);
-    await area.set({ [SETTINGS_KEY]: current });
-    return current;
-  }
-
-  /** Queued settings change; the registrations are brought in line before it reports success. */
+  /**
+   * A change to the permission settings. It is an intent change like a script write: one storage write that also
+   * carries the marker, then a reconcile, all in one queue task.
+   */
   const updateSettings = (update) =>
-    exclusive(async () => {
-      await markDirty();
-      const current = await writeSettings(update);
-      await sync();
+    queue.run(async () => {
+      const current = await settings();
+      update(current);
+      const marker = await intent.next();
+      await intent.write({ [SETTINGS_KEY]: current }, marker);
+      await reconcileHeld();
       return current;
     });
-
-  // "Dirty" means the browser's registrations may differ from storage: registration intent changed (save, enable,
-  // disable, delete, global toggle, site policy) and no reconcile against the real registrations has succeeded since.
-  // It is persisted before the change is made, so a restarted background, or one that cannot reach the API at all,
-  // still knows revocations are owed. Only a successful reconcile clears it.
-  let state; // { dirty, message }
-  let generation = 0;
-  async function load() {
-    if (state === undefined) {
-      const stored = (await area.get(SYNC_KEY))[SYNC_KEY];
-      state = { dirty: Boolean(stored?.dirty ?? stored?.pending), message: stored?.message ?? "" };
-    }
-    return state;
-  }
-  async function saveState(next) {
-    state = next;
-    await area.set({ [SYNC_KEY]: { dirty: next.dirty, pending: next.dirty, message: next.message } });
-  }
-  async function markDirty() {
-    generation += 1;
-    const current = await load();
-    if (!current.dirty) await saveState({ dirty: true, message: current.message });
-  }
 
   // Retries are coalesced into one, and back off exponentially (capped) while the browser keeps refusing.
   const RETRY_BASE_MS = 1000;
@@ -160,43 +143,40 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
   let retrying = null;
 
   /**
-   * Makes the browser's registered user scripts match storage: one registration per enabled JavaScript change
-   * (only while JavaScript is on), each in a world of its own, none for anything else. Store writes that change
-   * the scripts await it, so "disabled" or "deleted" is true in the browser before they report success.
-   *
-   * It never rejects: when the browser refuses (for example Chrome's "Allow user scripts" is off, which rejects
-   * `getScripts`) or offers no API at all, the state stays dirty, is shown to the user and is retried by `retry()`.
-   * A registration that could not be removed stays live until then. Resolves `{ ok, message }`.
-   * With `onlyIfDirty`, the dirty check happens at the front of the queue.
+   * Reconciles the browser's registrations with storage. Must run inside a queue task (the store calls it as its
+   * `afterWrite`); `sync` and `retry` are the queued entry points. It never throws: when the browser refuses (for
+   * example Chrome's "Allow user scripts" is off and `getScripts` rejects) or offers no API, the marker stays dirty,
+   * the message says why, and `retry` tries again later. A registration that could not be removed stays live until
+   * then. Resolves `{ ok, message }`. With `onlyIfDirty`, nothing happens when nothing is owed.
    */
-  function sync({ onlyIfDirty = false } = {}) {
-    const run = syncing.then(async () => {
-      if (onlyIfDirty && !(await load()).dirty) return { ok: true };
-      const started = generation;
-      try {
-        if (!api()) {
-          // Without the API there is nothing to reconcile, unless a revocation is still owed: then say so.
-          if (!(await load()).dirty) return { ok: true };
-          throw new Error("The browser has not allowed user scripts, so changes cannot be applied yet.");
-        }
-        await reconcile();
-        failures = 0;
-        notBefore = 0;
-        // A change made while this ran is reconciled by its own queued sync, so it stays dirty until then.
-        if (generation === started) await saveState({ dirty: false, message: "" });
-        return { ok: true };
-      } catch (error) {
-        const message = error?.message ?? String(error);
-        console.warn("Perso XXL could not update user scripts:", message);
-        failures += 1;
-        notBefore = Date.now() + Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (failures - 1));
-        await saveState({ dirty: true, message }).catch(() => {});
-        return { ok: false, message };
+  async function reconcileHeld({ onlyIfDirty = false } = {}) {
+    let revision = null;
+    try {
+      const owed = await intent.read();
+      if (onlyIfDirty && !owed.dirty) return { ok: true };
+      revision = owed.revision;
+      if (!api()) {
+        // Without the API there is nothing to reconcile, unless a revocation is still owed: then say so.
+        if (!owed.dirty) return { ok: true };
+        throw new Error("The browser has not allowed user scripts, so changes cannot be applied yet.");
       }
-    });
-    syncing = run;
-    return run;
+      await reconcile();
+      failures = 0;
+      notBefore = 0;
+      await intent.settle(revision, { dirty: false });
+      return { ok: true };
+    } catch (error) {
+      const message = error?.message ?? String(error);
+      console.warn("Perso XXL could not update user scripts:", message);
+      failures += 1;
+      notBefore = Date.now() + Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (failures - 1));
+      if (revision !== null) await intent.settle(revision, { dirty: true, message }).catch(() => {});
+      return { ok: false, message };
+    }
   }
+
+  /** A full reconcile, queued behind whatever is running. */
+  const sync = () => queue.run(() => reconcileHeld());
 
   /**
    * Called on every background wake-up and page load. Does nothing unless a reconcile is owed; at most one retry
@@ -214,14 +194,19 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
       }
       return Promise.resolve({ ok: false, deferred: true });
     }
-    retrying = sync({ onlyIfDirty: true }).finally(() => { retrying = null; });
+    // The dirty check happens inside the queue task, so it sees every intent change queued before it.
+    retrying = queue.run(() => reconcileHeld({ onlyIfDirty: true })).finally(() => { retrying = null; });
     return retrying;
   }
 
   /** What the user should be told: whether the browser has applied every change yet. Never syncs. */
   async function syncStatus() {
-    const current = await load();
-    return current.dirty ? { pending: true, message: current.message } : { pending: false };
+    try {
+      const current = await intent.read();
+      return current.dirty ? { pending: true, message: current.message } : { pending: false };
+    } catch {
+      return { pending: false };
+    }
   }
 
   async function reconcile() {
@@ -399,38 +384,42 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
         if (decision === "never") await updateSettings((current) => { current.sites[origin] = "never"; });
       }
       if (decision === "never" || decision === "deny" || signal?.aborted) throw new Error("JavaScript was not approved.");
-      // Commit in the queue that serializes policy changes: recheck everything, write the script, then the policy.
-      return await exclusive(async () => {
-        const stillAllowed = (latest) =>
-          latest.enabled && latest.sites[origin] !== "never" && !signal?.aborted && api() &&
-          !(policy === "always" && latest.sites[origin] !== "always");
-        if (!stillAllowed(await settings())) throw new Error("JavaScript permission changed. Ask again.");
-        // Runs inside the storage write, right before it. Everything it awaits comes first and everything it
-        // checks is synchronous at the end, so nothing can interleave between its last check and the write
-        // starting: that is the point of no return. A cancellation arriving later cannot stop the save.
-        const precommit = async () => {
-          const latest = await settings();
-          // The tab lookup is the last await, and bounded: the checks after it are synchronous.
-          let timer;
-          const current = await Promise.race([
-            browser.tabs.get(tab.id).catch(() => null),
-            new Promise((resolve) => { timer = setTimeout(() => resolve(null), TAB_LOOKUP_MS); }),
-          ]);
-          clearTimeout(timer);
-          if (!stillAllowed(latest)) throw new Error("JavaScript permission changed. Ask again.");
-          if (signal?.aborted) throw new Error("JavaScript was not approved.");
-          if (siteOf(current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
-        };
-        const saved = await store.saveScript(script, id, { precommit });
-        if (decision === "always") {
-          await writeSettings((stored) => { if (stored.sites[origin] === undefined) stored.sites[origin] = "always"; });
-        }
-        return saved;
-      });
+      // Commit: one queue task in the store. `precommit` rechecks everything and is the last thing awaited before the
+      // single write that stores the script together with its marker; the site policy is written right after.
+      const stillAllowed = (latest) =>
+        latest.enabled && latest.sites[origin] !== "never" && !signal?.aborted && api() &&
+        !(policy === "always" && latest.sites[origin] !== "always");
+      if (!stillAllowed(await settings())) throw new Error("JavaScript permission changed. Ask again.");
+      // Everything precommit awaits comes first and everything it checks is synchronous at the end, so nothing can
+      // interleave between its last check and the write: that is the point of no return. A cancellation arriving
+      // later cannot stop the save.
+      const precommit = async () => {
+        const latest = await settings();
+        // The tab lookup is the last await, and bounded.
+        let timer;
+        const current = await Promise.race([
+          browser.tabs.get(tab.id).catch(() => null),
+          new Promise((resolve) => { timer = setTimeout(() => resolve(null), TAB_LOOKUP_MS); }),
+        ]);
+        clearTimeout(timer);
+        if (!stillAllowed(latest)) throw new Error("JavaScript permission changed. Ask again.");
+        if (signal?.aborted) throw new Error("JavaScript was not approved.");
+        if (siteOf(current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
+      };
+      // Remembering "always" does not change which scripts are registered, so it needs no marker. It is still
+      // written inside the same queue task, so no other policy change can interleave.
+      const postcommit = async () => {
+        if (decision !== "always") return;
+        try {
+          const stored = await settings();
+          if (stored.sites[origin] === undefined) await area.set({ [SETTINGS_KEY]: { ...stored, sites: { ...stored.sites, [origin]: "always" } } });
+        } catch {}
+      };
+      return await store.saveScript(script, id, { precommit, postcommit });
     } finally {
       release();
     }
   }
 
-  return { save, sync, retry, markDirty, syncStatus, settingsMessage, approvalMessage };
+  return { save, sync, retry, reconcileHeld, syncStatus, settingsMessage, approvalMessage };
 }
