@@ -7,6 +7,7 @@ import { scopeMatches } from "../../../shared/modification.js";
 import { AGENT_PORT, RPC } from "../common/messages.js";
 import { createStoreClient } from "../common/storage.js";
 import { dataUrl, takeImages } from "./images.js";
+import { markdownToDom } from "./markdown.js";
 
 const LOGO_PATH = "../assets/logo.png";
 const SUGGESTIONS = ["Hide the distracting parts", "Make this page dark", "Make the text bigger"];
@@ -268,7 +269,12 @@ function createPanel({ store }) {
     return node;
   }
 
-  const addBubble = (role, text) => addMessage(h("div", { class: `bubble ${role}` }, text));
+  const addBubble = (role, text) =>
+    addMessage(
+      role === "assistant"
+        ? h("div", { class: "bubble assistant markdown" }, markdownToDom(text))
+        : h("div", { class: `bubble ${role}` }, text),
+    );
 
   /** The user's bubble keeps what was attached: numbered picked elements and image thumbnails. */
   function addUserBubble(text, { picks, images }) {
