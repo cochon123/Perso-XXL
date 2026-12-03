@@ -51,8 +51,10 @@ export function createStore({
   // What it returns (storage entries) is written in that same single write.
   // `finalCheck` is synchronous and runs in the same continuation that calls `area.set`, with no await between them.
   // Returns what `afterWrite` returned (the reconcile's verdict), so callers can report what really happened.
-  const writeAll = async (all, { precommit, finalCheck } = {}) => {
-    const touchesScripts = scriptSignature(all) !== signatures.get(all);
+  // `verify` asks for a fresh verdict even when the desired scripts did not change (a repeated turn-off of a script),
+  // so a dashboard never mistakes a no-op for an unverified removal.
+  const writeAll = async (all, { precommit, finalCheck, verify = false } = {}) => {
+    const touchesScripts = verify || scriptSignature(all) !== signatures.get(all);
     const extra = (await precommit?.()) ?? {};
     finalCheck?.();
     await area.set({ [MODIFICATIONS]: all, ...extra });
@@ -155,7 +157,7 @@ export function createStore({
         const all = await readAll();
         if (!all[id]) return null;
         all[id] = { ...all[id], enabled: Boolean(enabled), updatedAt: now() };
-        return withApplied(all[id], await writeAll(all));
+        return withApplied(all[id], await writeAll(all, { verify: Boolean(all[id].javascript) }));
       });
     },
 

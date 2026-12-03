@@ -285,7 +285,7 @@ function modRow(mod) {
     onClick: async () => {
       const turningOff = mod.enabled;
       const updated = await store.setEnabled(mod.id, !mod.enabled);
-      if (turningOff && unverified.note(mod, updated?.applied)) renderMods(shownMods);
+      if (turningOff && updated && unverified.note(mod, updated.applied)) renderMods(shownMods);
     },
   });
   const viewBtn = el("button", { type: "button", onClick: () => {
@@ -295,7 +295,8 @@ function modRow(mod) {
   const deleteBtn = el("button", { type: "button", onClick: () => {
     if (deleteBtn.classList.contains("danger")) {
       return store.remove(mod.id).then((removed) => {
-        if (unverified.note(mod, removed?.applied, { deleted: true })) renderMods(shownMods);
+        // null: another delete of the same change already went through (and reported its own verdict).
+        if (removed && unverified.note(mod, removed.applied, { deleted: true })) renderMods(shownMods);
       });
     }
     deleteBtn.classList.add("danger");

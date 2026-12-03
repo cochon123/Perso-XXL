@@ -730,6 +730,20 @@ describe("revocation that the browser refuses", () => {
     expect(gone.content[0].text).toMatch(/Deleted .*Saved, but the browser has not applied it yet/);
   });
 
+  it("gives a repeated turn-off a fresh verdict, and a repeated delete no verdict to misread", async () => {
+    const { browser, store, configure, install } = setup();
+    await configure();
+    const mod = await install();
+    const first = await store.setEnabled(mod.id, false);
+    expect(first.applied).toEqual({ ok: true });
+    const calls = browser.userScripts.getScripts.mock.calls.length;
+    const again = await store.setEnabled(mod.id, false); // nothing to change, but the dashboard still needs proof
+    expect(again.applied).toEqual({ ok: true });
+    expect(browser.userScripts.getScripts.mock.calls.length).toBeGreaterThan(calls);
+    expect((await store.remove(mod.id)).applied).toEqual({ ok: true });
+    expect(await store.remove(mod.id)).toBeNull(); // the second confirmation finds nothing: no verdict, no warning
+  });
+
   it("tells the agent when a saved script could not be registered yet", async () => {
     const { browser, service, store, configure } = setup();
     await configure();

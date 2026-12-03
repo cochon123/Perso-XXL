@@ -13,9 +13,11 @@ export const BANNER_WARNING =
 export function createUnverified() {
   const entries = new Map();
   return {
-    /** Records a turn-off or delete with the verdict `applied` the store returned. True when a warning is owed. */
+    /** Records a turn-off or delete with the verdict `applied` the store returned. True when the warnings changed. */
     note(mod, applied, { deleted = false } = {}) {
-      if (!mod?.javascript || applied?.ok === true) return false;
+      if (!mod?.javascript) return false;
+      // A verified verdict also retires an earlier warning for the same change.
+      if (applied?.ok === true) return entries.delete(mod.id);
       entries.set(mod.id, { mod: { id: mod.id, title: mod.title }, deleted });
       return true;
     },

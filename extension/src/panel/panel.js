@@ -628,11 +628,12 @@ function createPanel({ store }) {
   const turnOff = async (mod) => {
     const turningOff = mod.enabled;
     const updated = await store.setEnabled(mod.id, !mod.enabled);
-    if (turningOff && unverified.note(mod, updated?.applied)) renderPageMods();
+    if (turningOff && updated && unverified.note(mod, updated.applied)) renderPageMods();
   };
   const remove = async (mod) => {
     const removed = await store.remove(mod.id);
-    if (unverified.note(mod, removed?.applied, { deleted: true })) renderPageMods();
+    // null: another delete of the same change already went through (and reported its own verdict).
+    if (removed && unverified.note(mod, removed.applied, { deleted: true })) renderPageMods();
   };
 
   function modRow(mod) {

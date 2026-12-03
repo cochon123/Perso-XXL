@@ -19,6 +19,14 @@ describe("what a dashboard must warn about", () => {
     expect(unverified.warns("css")).toBe(false);
   });
 
+  it("retires a warning when a later verdict for the same change is verified", () => {
+    const unverified = createUnverified();
+    expect(unverified.note(script, { ok: false })).toBe(true);
+    expect(unverified.note(script, { ok: true })).toBe(true); // the warning went away: re-render
+    expect(unverified.warns("mod_a")).toBe(false);
+    expect(unverified.note(script, { ok: true })).toBe(false); // nothing left to change
+  });
+
   it("keeps a placeholder for a deleted change until the browser caught up", () => {
     const unverified = createUnverified();
     unverified.note(script, { ok: false }, { deleted: true });
