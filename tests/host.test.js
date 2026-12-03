@@ -178,6 +178,7 @@ describe("native host", () => {
     const { socket, welcome } = await connectToHost(endpoint, { token: user.token, onMessage: (m) => messages.push(m) });
     cleanups.push(() => socket.destroy());
     expect(welcome).toMatchObject({ installId: INSTALL_A, browser: "chrome", extensionVersion: "1.0.0" });
+    expect(welcome.features).toContain("cancel");
     socket.write(`${JSON.stringify({ type: MSG.CALL, id: "c1", tool: "list_tabs", args: { x: 1 } })}\n`);
     await until(() => messages.length);
     expect(messages[0]).toEqual({ type: MSG.RESULT, id: "c1", result: ok('ran list_tabs {"x":1}') });
@@ -392,6 +393,64 @@ describe("browser router (the MCP server's side)", () => {
     const { received } = await startHost(user, { onCall: () => ok("x") });
     await newRouter(user, { lockTabId: 9 }).call("read_page", {});
     expect(received.find((m) => m.type === MSG.CALL).lockTabId).toBe(9);
+  });
+
+  it("tells the browser to cancel a save_javascript call when the caller aborts", async () => {
+    const user = newUser();
+    const { received } = await startHost(user, { onCall: () => undefined });
+    const router = newRouter(user);
+    const abort = new AbortController();
+    const pending = router.call("save_javascript", { title: "t" }, { signal: abort.signal });
+    const settled = expect(pending).rejects.toThrow(/cancelled/);
+    await until(() => received.some((m) => m.type === MSG.CALL));
+    abort.abort();
+    await settled;
+    await until(() => received.some((m) => m.type === MSG.CANCEL_CALL));
+    expect(received.find((m) => m.type === MSG.CANCEL_CALL).id).toBe(received.find((m) => m.type === MSG.CALL).id);
+  });
+
+  it("refuses save_javascript through a helper that does not announce cancellation", async () => {
+    const user = newUser();
+    await startHost(user, { onCall: () => ok("x") });
+    const router = newRouter(user);
+    await router.call("list_tabs", {});
+    for (const host of router.hosts.values()) host.welcome.features = ["images"];
+    await expect(router.call("save_javascript", { title: "t" })).rejects.toThrow(/out of date.*setup/s);
+    for (const host of router.hosts.values()) delete host.welcome.features;
+    await expect(router.call("save_javascript", { title: "t" })).rejects.toThrow(/out of date/);
+    await expect(router.call("list_tabs", {})).resolves.toEqual(ok("x"));
+  });
+
+  it("refuses save_javascript from an MCP server that does not advertise cancellation", async () => {
+    const user = newUser();
+    const { received } = await startHost(user, { onCall: () => ok("x") });
+    const [endpoint] = listEndpoints(user.ctx);
+    const messages = [];
+    const { socket } = await connectToHost(endpoint, { token: user.token, features: [], onMessage: (m) => messages.push(m) });
+    cleanups.push(() => socket.destroy());
+    socket.write(`${JSON.stringify({ type: MSG.CALL, id: "old", tool: "save_javascript", args: {} })}\n`);
+    socket.write(`${JSON.stringify({ type: MSG.CALL, id: "fine", tool: "list_tabs", args: {} })}\n`);
+    await until(() => messages.length >= 2);
+    const old = messages.find((m) => m.id === "old");
+    expect(old.result.isError).toBe(true);
+    expect(old.result.content[0].text).toMatch(/out of date.*setup.*restart the agent/s);
+    expect(received.filter((m) => m.type === MSG.CALL).map((m) => m.tool)).toEqual(["list_tabs"]);
+    expect(messages.find((m) => m.id === "fine").result).toEqual(ok("x"));
+  });
+
+  it("does not forward cancellation of other tools, and rejects an already aborted call", async () => {
+    const user = newUser();
+    const { received } = await startHost(user, { onCall: () => undefined });
+    const router = newRouter(user);
+    const abort = new AbortController();
+    const pending = router.call("screenshot", {}, { signal: abort.signal });
+    const settled = expect(pending).rejects.toThrow(/cancelled/);
+    await until(() => received.some((m) => m.type === MSG.CALL));
+    abort.abort();
+    await settled;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(received.some((m) => m.type === MSG.CANCEL_CALL)).toBe(false);
+    await expect(router.call("screenshot", {}, { signal: AbortSignal.abort() })).rejects.toThrow(/cancelled/);
   });
 
   it("fails an in-flight call when the host goes away", async () => {

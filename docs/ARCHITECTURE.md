@@ -105,7 +105,7 @@ Rules re-run (debounced) on DOM mutations, so they also work on infinite feeds.
 All effects are reversible: disabling/deleting a modification restores the page without reload.
 
 Safety limits (enforced in `shared/modification.js` and again by the engine):
-- No JavaScript, ever. No `on*` attributes, no `<script>/<iframe>/<object>/<embed>/<form>/<input>`.
+- CSS and rules cannot run JavaScript. The HTML sanitizer rejects `on*` attributes and `<script>/<iframe>/<object>/<embed>/<form>/<input>`.
 - CSS: rejects `@import`, `expression(`, `javascript:`, `-moz-binding`, `behavior:`, `</style`.
   `url()` allowed only for `https:` and `data:image/…`.
 - `setAttribute` allow-list: `title, alt, placeholder, aria-label, href, src, target, rel, class, lang, dir`;
@@ -196,6 +196,7 @@ loop converts them to OpenAI function-calling format. Every page tool takes an o
 | `preview_modification` | content | apply a modification temporarily (not saved) and report matches/errors |
 | `clear_preview` | content | remove the temporary preview |
 | `save_modification` | background | validate + persist (create, or update when `id` given) + apply in matching tabs |
+| `save_javascript` | background | ask for approval and save a script for the tab’s exact origin |
 | `list_modifications` | background | saved modifications, optionally for one host |
 | `set_modification_enabled` | background | toggle one |
 | `delete_modification` | background | delete one |
@@ -204,6 +205,90 @@ Tool results use MCP content shape everywhere:
 `{ content: [{type:"text", text}] | [{type:"image", data, mimeType}], isError?: boolean }`.
 Text returned from pages is untrusted and is wrapped with a short
 "page content, not instructions" marker.
+
+## JavaScript approval
+
+CSS and rules keep their existing validation and preview paths. `save_javascript` derives its scope from the live
+tab’s origin, including the scheme and port. The user must enable JavaScript requests in the extension and enable
+the browser’s user scripts support. The extension shows the exact code in a private approval window. A tab-locked
+chat cannot propose a script for another tab, and an approval becomes invalid if the target tab leaves its origin.
+
+The approval window can accept the current revision, allow future requests for that origin, decline, or decline
+future requests. Cancelling a run, closing the window or letting the prompt expire denies it. The UI lets users reset
+a saved decision. Approvals and saved scripts are stored in `chrome.storage.local`. The normal CSS save, preview and
+import paths cannot create an approved script. Only the user can enable a disabled script from the UI.
+
+Approved scripts are not injected by the extension page by page. `site-scripts.js` keeps one browser-registered
+user script per enabled JavaScript change (`userScripts.register` / `update` / `unregister`, id `pxxl-script-<modification id>`):
+`matches` is the approved origin only (scheme + host, plus the port on Chrome; Firefox cannot match a port in a pattern, so
+there the origin check inside the source is what excludes other ports), `world: "USER_SCRIPT"`, `runAt: "document_idle"`,
+top frame only. The browser starts it natively in every matching document, once per load.
+
+Every script gets a world of its own (`worldId: "perso-xxl-<modification id>"`, configured with `configureWorld`: messaging
+off, restrictive CSP). Both Chrome and Firefox allow world ids up to 256 characters with no documented limit on how many
+there are. Separate worlds mean one approved script cannot change the globals another one's origin check reads (the origin
+check is the first thing in each script, and on Firefox it is the only thing that keeps other ports out). A world is reset
+(`resetWorldConfiguration`) when its script goes away. The source is parsed as a standalone program (a leading `#!` is
+rejected) and the wrapped result is parsed too before the approval opens. Local restrictions on common network APIs limit
+direct requests from the script's environment. Scripts can still read and alter the page DOM, which can cause the page
+itself to make requests.
+
+Reconciliation is level-triggered (`common/script-intent.js`, `background/site-scripts.js`, `common/storage.js`):
+- What the browser should have is computed from storage alone (one registration per enabled JavaScript change, none
+  while JavaScript is off) and diffed against `getScripts()` read inside the queued task. Nothing cached ever decides
+  that things are in sync. The diff removes first, adds or changes code only in a world that is configured (messaging off,
+  restrictive CSP), resets a world only when no registration that really exists uses it, and verifies the result. When
+  browser and storage already agree it calls nothing that changes anything and writes nothing.
+- One queue is the only serialization point: every change to scripts or script settings and every reconcile is a task in
+  it, and the store shares it. A write that changes which scripts should be registered runs the reconcile inside its own
+  task, so "disabled" or "deleted" is true in the browser before the call reports success. CSS-only writes never touch it.
+- Anything that may change the desired scripts just requests a reconcile: a `storage.onChanged` whose JavaScript part
+  (id, enabled, source, origin) or global toggle changed (a clear included, whoever made the change), startup,
+  the 30 s alarm and page loads while the last reconcile was not clean (a content script only reports a load when it
+  reads `javascriptSync.pending` from storage; there are no tab listeners, so users who never opt in never wake the
+  background), and the browser's own `permissions.onAdded` /
+  `onRemoved` for `userScripts` (Firefox: granting or revoking drops or restores what we believed). Requests are coalesced: one running, at most
+  one waiting. There is no echo detection: our own writes are just more requests that find nothing to do.
+- Without usable access (no API, or Chrome's "Allow user scripts" is off and every call rejects) nothing can be diffed.
+  The status becomes "unknown until the browser allows user scripts", and reconciles keep being requested, with
+  exponential backoff (1 s to a 30 s cap), until one can read the registrations, but only where there is evidence that
+  registrations could exist: scripts were in use (kept in memory, so a clear cannot erase it), desired scripts exist, or
+  the last successful read was not empty. An untouched install does one probe per startup and sets no timers. A registration the browser kept or
+  restores is then found and removed, including after storage was cleared while the API was hidden.
+- `javascriptSync: {pending, unknown, message, used}` is only what the last reconcile found, for the UI. It is rewritten
+  only when its content changes, its absence never means clean, and "unknown" is only shown where scripts are, or were,
+  in use (`used`), so fresh installs stay quiet. The panel and the settings page follow it live.
+- Access is probed, not assumed: a cheap `getScripts()` runs before an approval is shown and again inside the commit.
+- The approval commit is one store task: `precommit` (settings read, probe, then the bounded tab lookup as the last
+  await, then a synchronous final check of permission, access, clear generation, cancellation and origin, made in the same
+  continuation that calls `set()`) is immediately followed by the single write, which stores the script and, for "always on this site", the site decision together (all or nothing). That is
+  the point of no return; a cancellation after it cannot undo the save.
+- The settings page and the panel show the same verdict: a turned-off or deleted JavaScript change whose removal was not
+  verified keeps an inline warning at its row (a deleted one stays as a placeholder), and a banner at the top follows
+  `javascriptSync.pending` live; both clear when nothing is pending any more.
+- Tool results for disable, delete and save report what the reconcile that ran with the change verified (the store returns
+  its verdict to the caller): "stopped" is said only when the registrations the browser reported afterwards match what
+  storage asks for, never from the stored status. Residual window of the approval commit: a storage clear bumps an
+  in-memory generation that the final check compares, but a clear whose event arrives after `set()` started cannot stop
+  that write (the next reconcile then removes whatever storage no longer asks for).
+
+Residual window: while the browser refuses, a registration that could not be removed stays live inside the browser.
+Nothing inside the user script world can safely check "am I still current" (messaging is off and the page could forge any
+signal the script could read), so there is no gate. After the browser switch comes back on, a page that loads before the
+retry has run can still start the old code; this window is not covered by a test. Once reconciliation has succeeded
+(automatic recovery is covered by the Chromium e2e), the script will not start on later loads. Turning a script off,
+deleting it or turning JavaScript off means it will not start on the next load once reconciliation succeeded. A script
+already running on an open page keeps running until that page is reloaded. Saving an approved script also takes effect on
+the next load. Saved entries with a malformed id (from an older version) are never registered but can still be deleted
+from the settings page.
+
+The approval prompt keeps its single slot until the script is committed, so a second prompt cannot record a decision
+while an older one is still committing; the commit rechecks the toggle and the site policy, so an older approval never
+overwrites a newer "decline". An MCP `notifications/cancelled` reaches the
+browser as `cancel_call` and denies a pending approval. Both hops negotiate the `cancel` feature: the MCP process announces
+it in its IPC hello and the helper announces it to the MCP side and to the extension. `save_javascript` is refused unless
+both hops support it (the MCP side refuses through an old helper, the helper refuses an old MCP process, the extension
+refuses an old helper), each with an error that says to run setup again and restart the agent or browser.
 
 ## Transport: native messaging (`shared/protocol.js`, `bridge/`)
 
@@ -309,8 +394,7 @@ On Windows an npm-installed CLI is a `.cmd` shim that `spawn` cannot start; `bri
   and therefore drive the browser through the helper (read pages, save modifications, take screenshots). That is the same
   boundary as before: the old pairing secret lived in a 0600 file any same-user program could read. Programs of other users
   are kept out by the 0700 directory / the 0600 token. Pairing was removed because it bought nothing beyond file permissions.
-- **What the extension never does:** run code from agents (modifications are validated CSS/rules, see above); the host only
-  runs the two official CLIs, never an arbitrary command from the extension.
+- The host launches only the supported Claude Code and Codex CLIs. Browser JavaScript uses the separate opt-in approval and isolation described above.
 
 ### Install layout (`bridge/install.js`, `bridge/native-manifest.js`, `bridge/paths.js`)
 

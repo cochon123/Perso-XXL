@@ -249,7 +249,7 @@
         <div class="split__text">
           <p class="eyebrow">Always reversible</p>
           <h2 id="undo-h">Every change has an off switch.</h2>
-          <p class="sub">Each change is saved as its own named item, scoped to the site. Toggle it or delete it and the page goes back without a reload. (JavaScript changes, if you allow them, only stop starting; reload pages that are already open.) The settings page lists everything per site, with export and import.</p>
+          <p class="sub">Toggle or delete a style change to undo it immediately. For JavaScript changes, wait for the browser to confirm removal, then reload the page. You can manage your saved changes in settings.</p>
           <p class="sub">Try it: flip a switch or delete a change.</p>
         </div>
         <div class="mods" id="mods">
@@ -325,7 +325,7 @@
             <li>There is no global "yes". Approval is per site.</li>
             <li>The window shows the exact site, what the script is meant to do, and its source code.</li>
             <li>Approved scripts run isolated from the extension and the site's own code, with common network APIs blocked.</li>
-            <li>Switch it off or delete it and it no longer starts on that site (reload pages that are already open).</li>
+            <li>Turn a script off or delete it to stop it from starting once the browser confirms removal. Reload open pages to clear its effects.</li>
           </ul>
           <p class="fine fine--left">Scripts still share the page's DOM, so read the code before you approve. Chromium also needs its own "user scripts" browser setting turned on.</p>
         </div>
@@ -402,7 +402,7 @@
           </details>
           <details>
             <summary>What if a change breaks the page?</summary>
-            <p>Turn it off or delete it from the panel's "This page" tab. CSS and declarative changes are undone without a reload. A JavaScript change you approved stops starting on that site, but pages that are already open keep it until you reload. Everything is stored per site, and you can export it all from settings.</p>
+            <p>Turn it off or delete it from the panel's "This page" tab. Styles are undone immediately. For JavaScript, wait for the browser to confirm removal, then reload. You can export your changes from settings. Imported scripts need fresh approval.</p>
           </details>
           <details>
             <summary>Does it sync across my devices?</summary>

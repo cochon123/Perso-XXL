@@ -30,7 +30,7 @@ import { configDir, configFile, defaultContext, installDir, installedCli, launch
 import { BRIDGE_VERSION } from "./version.js";
 
 export const SERVER_NAME = "perso-xxl";
-export const RELEASES_URL = "https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0";
+export const RELEASES_URL = "https://github.com/cochon123/Perso-XXL/releases/tag/v1.2.0";
 const VERSIONS_DIR = ".perso-xxl-versions";
 const INSTALL_MARKER = ".perso-xxl-installed";
 const MARKER_CONTENT = "Perso XXL native messaging\n";

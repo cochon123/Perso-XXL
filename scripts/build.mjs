@@ -21,6 +21,7 @@ function manifestFor(target, base) {
   const manifest = { ...base, version };
   if (target === "firefox") {
     delete manifest.minimum_chrome_version;
+    manifest.optional_permissions = ["userScripts"];
     manifest.background = { scripts: [base.background.service_worker] };
     // `key` pins Chrome's extension id; Firefox's id is browser_specific_settings below.
     delete manifest.key;
@@ -33,6 +34,8 @@ function manifestFor(target, base) {
         data_collection_permissions: { required: ["none"], optional: ["websiteContent", "browsingActivity"] },
       },
     };
+  } else {
+    manifest.permissions = [...base.permissions, "userScripts"];
   }
   return manifest;
 }
@@ -49,6 +52,7 @@ async function buildTarget(target, base) {
       content: path.join(src, "src/content/index.js"),
       "options/options": path.join(src, "src/options/options.js"),
       "panel/panel": path.join(src, "src/panel/panel.js"),
+      "scripts/approval": path.join(src, "src/scripts/approval.js"),
     },
     outdir: out,
     bundle: true,
@@ -66,6 +70,7 @@ async function buildTarget(target, base) {
   for (const file of ["panel.html", "panel.css"]) {
     await cp(path.join(src, "src/panel", file), path.join(out, "panel", file));
   }
+  await cp(path.join(src, "src/scripts/approval.html"), path.join(out, "scripts/approval.html"));
   await writeFile(path.join(out, "manifest.json"), `${JSON.stringify(manifestFor(target, base), null, 2)}\n`);
   return out;
 }

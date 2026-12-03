@@ -40,7 +40,7 @@ const argv = new Set(process.argv.slice(2));
 
 const EXPECTED_TOOLS = [
   "list_tabs", "read_page", "find_elements", "get_user_selection", "screenshot", "preview_modification",
-  "clear_preview", "save_modification", "list_modifications", "set_modification_enabled", "delete_modification",
+  "clear_preview", "save_modification", "save_javascript", "list_modifications", "set_modification_enabled", "delete_modification",
 ];
 const EXPECTED_MRBEAST = 5; // channel "MrBeast" cards in fixture.html
 const SCREENSHOT_DIR = await mkdtemp(join(tmpdir(), "pxxl-e2e-firefox-shots-"));
@@ -217,10 +217,11 @@ class Bidi {
   }
 
   /** Runs `expression` in the top-level realm of `context` and returns its JSON-stringified value. */
-  async evalIn(context, expression) {
+  async evalIn(context, expression, { userActivation = false } = {}) {
     const r = await this.send("script.evaluate", {
       expression,
       target: { context },
+      ...(userActivation && { userActivation }),
       awaitPromise: true,
       resultOwnership: "none",
       serializationOptions: { maxObjectDepth: 0 },
@@ -233,8 +234,8 @@ class Bidi {
   }
 
   /** JSON-valued evaluation: the expression must return a string holding JSON. */
-  async json(context, expression) {
-    const s = await this.evalIn(context, expression);
+  async json(context, expression, options) {
+    const s = await this.evalIn(context, expression, options);
     return JSON.parse(s);
   }
 
@@ -428,6 +429,12 @@ async function main() {
 
   try {
     await writeProfile(profileDir);
+    if (!argv.has("--skip-scripts")) {
+      // Grant the optional browser permission in this temporary profile. The script approval below is still interactive.
+      await writeFile(join(profileDir, "extension-preferences.json"), JSON.stringify({
+        [EXT_ID]: { permissions: ["userScripts"], origins: [] },
+      }));
+    }
 
     await check("0. `setup` (temp HOME) writes the Firefox-family host manifest and installs the helper", async () => {
       const setupEnv = { ...process.env, ...dirs, HOME: home, CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex") };
@@ -480,10 +487,10 @@ async function main() {
             return `protocol ${r.protocolVersion}, ${r.instructions.length} chars of instructions`;
     });
 
-    await check("3b. tools/list returns the 11 tools", async () => {
+    await check("3b. tools/list returns the 12 tools", async () => {
       const r = await bridge.request("tools/list", {});
       const names = r.tools.map((t) => t.name);
-      expect(names.length === 11, `expected 11 tools, got ${names.length}: ${names.join(", ")}`);
+      expect(names.length === EXPECTED_TOOLS.length, `expected ${EXPECTED_TOOLS.length} tools, got ${names.length}: ${names.join(", ")}`);
       const missing = EXPECTED_TOOLS.filter((n) => !names.includes(n));
       expect(!missing.length, `missing tools: ${missing.join(", ")}`);
       return `${names.length} tools`;
@@ -629,6 +636,142 @@ async function main() {
       await bidi.evalIn(optionsTab, `browser.tabs.query({ url: ${JSON.stringify(`${EXT_ORIGIN}/panel/panel.html`)} }).then(ts => browser.tabs.remove(ts.map(t => t.id)).then(() => "ok"))`);
       return `renders ${text.length} chars of text (first line: "${text.split("\n")[0].slice(0, 60)}")`;
     });
+
+    if (!argv.has("--skip-scripts")) {
+      /** Proposes `proposal` over MCP and clicks "Allow this script" in the real approval window. Returns the saved modification. */
+      const proposeAndApprove = async (proposal) => {
+        const pending = bridge.call("save_javascript", proposal);
+        const approval = await waitForExtensionPage(bidi, `${EXT_ORIGIN}/scripts/approval.html?request=`);
+        await waitFor(() => bidi.evalIn(approval, `document.querySelector("#behavior").textContent === ${JSON.stringify(proposal.title)}`));
+        const { x, y } = await bidi.json(approval, `(() => {
+          const r = document.querySelector('[data-decision="once"]').getBoundingClientRect();
+          return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
+        })()`);
+        await bidi.send("input.performActions", {
+          context: approval,
+          actions: [{
+            type: "pointer", id: "script-approval", parameters: { pointerType: "mouse" },
+            actions: [
+              { type: "pointerMove", x, y, origin: "viewport" },
+              { type: "pointerDown", button: 0 },
+              { type: "pointerUp", button: 0 },
+            ],
+          }],
+        });
+        const result = await pending;
+        expect(!result.isError, textOf(result));
+        const mod = JSON.parse(textOf(await bridge.call("list_modifications", {}))).find((m) => m.title === proposal.title);
+        expect(mod?.scope.origin === new URL(PAGE_URL).origin, JSON.stringify(mod));
+        return mod;
+      };
+      const reload = () => bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
+      const dataset = (name) => bidi.evalIn(fixtureTab, `document.body.dataset.${name}`);
+
+      await check("javascript. MCP approval runs a script with direct network access blocked", async () => {
+        const config = await bidi.json(optionsTab, `browser.runtime.sendMessage({
+          type:"pxxl:script-settings",action:"enable",enabled:true
+        }).then(JSON.stringify)`);
+        expect(config.result?.available, JSON.stringify(config));
+        const proposal = {
+          tabId,
+          title: "Change the player speed",
+          description: "Set a fixture attribute and check the browser blocks direct fetch.",
+          javascript: `document.body.dataset.scriptRan = "true";
+    document.body.dataset.scriptRuns = String(Number(document.body.dataset.scriptRuns || 0) + 1);
+    document.body.dataset.firstSaw = String(globalThis.pxxlShared);
+    globalThis.pxxlShared = "first";
+    const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
+    Promise.allSettled(probes).then((results) => {
+      document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
+    });`,
+        };
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "JavaScript ran before approval");
+        const mod = await proposeAndApprove(proposal);
+        await reload();
+        await waitFor(() => dataset("scriptNetwork"));
+        expect(await dataset("scriptNetwork") === "blocked", "User script could make a direct fetch");
+        expect(await bidi.evalIn(fixtureTab, 'fetch("/js-network-probe").then(() => true)'), "the site lost access to its own fetch");
+        // Registered with the browser, so it starts once per page load (give a second start time to show itself).
+        await sleep(1500);
+        const runs = await dataset("scriptRuns");
+        expect(runs === "1", `expected exactly one run, got ${runs}`);
+
+        // The same host on another port is another origin. Firefox cannot match a port in a registration, so the
+        // script is injected there and its own origin guard has to stop it.
+        const other = await startFixture();
+        try {
+          const otherTab = await openTab(bidi, other.url);
+          await waitForFixture(bidi, otherTab);
+          await sleep(2000);
+          expect(!(await bidi.evalIn(otherTab, "!!document.body.dataset.scriptRan")), "the script ran on the same host at another port");
+          await bidi.send("browsingContext.close", { context: otherTab });
+        } finally {
+          other.server.close();
+        }
+        await bidi.send("browsingContext.activate", { context: fixtureTab });
+
+        // A second approved script on the same origin does not see the first one's globals: one world per script.
+        const second = await proposeAndApprove({
+          tabId,
+          title: "Second script",
+          description: "Checks that it does not share globals with another script.",
+          javascript: `document.body.dataset.secondSaw = String(globalThis.pxxlShared);
+    globalThis.pxxlShared = "second";`,
+        });
+        await reload();
+        await waitFor(() => dataset("secondSaw"));
+        await sleep(1000);
+        const sawFirst = await dataset("firstSaw");
+        const sawSecond = await dataset("secondSaw");
+        expect(sawFirst === "undefined" && sawSecond === "undefined", `scripts share a world: first saw ${sawFirst}, second saw ${sawSecond}`);
+        expect(!(await bridge.call("delete_modification", { id: second.id })).isError, "could not delete the second script");
+
+        expect(!(await bridge.call("set_modification_enabled", { id: mod.id, enabled: false })).isError, "could not turn off the script");
+        await reload();
+        await sleep(1500);
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "disabled JavaScript ran on reload");
+        // Only the user can turn it back on (the agent tool refuses); the settings page writes through the background.
+        const back = await bidi.json(optionsTab, `browser.runtime.sendMessage({type:"pxxl:store-write",method:"setEnabled",args:[${JSON.stringify(mod.id)},true]}).then(JSON.stringify)`);
+        expect(back?.result?.enabled === true, JSON.stringify(back));
+        await reload();
+        await waitFor(() => dataset("scriptRan"));
+        await sleep(1500);
+        expect((await dataset("scriptRuns")) === "1", "re-enabled script did not run exactly once");
+        expect(!(await bridge.call("delete_modification", { id: mod.id })).isError, "could not delete the script");
+        await reload();
+        await sleep(1500);
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "deleted JavaScript ran on reload");
+        return "approval required, fetch blocked, once per load, one world per script; disable and delete stop it on the next load";
+      });
+
+      await check("javascript. revoking the user-scripts permission keeps the revocation owed and says so", async () => {
+        const mod = await proposeAndApprove({ tabId, title: "Revoked with the permission", description: "Checks that a revocation survives a lost permission.", javascript: `document.body.dataset.probeRan = "true";` });
+        await reload();
+        await waitFor(() => dataset("probeRan"));
+        const observe = () => bidi.json(optionsTab, `(async () => {
+          const stored = (await browser.storage.local.get("javascriptSync")).javascriptSync;
+          return JSON.stringify({ dirty: stored?.pending === true, api: typeof browser.userScripts?.getScripts === "function" });
+        })()`);
+        expect((await bidi.json(optionsTab, `browser.permissions.remove({permissions:["userScripts"]}).then(JSON.stringify)`)) === true, "could not revoke the permission");
+        // Without the permission the browser drops the registrations and the API is gone from a new context.
+        const off = await bridge.call("set_modification_enabled", { id: mod.id, enabled: false });
+        expect(!off.isError, textOf(off));
+        expect(/not applied it yet/.test(textOf(off)), `the reply should say the change is only saved: ${textOf(off)}`);
+        const owed = await observe();
+        expect(owed.dirty === true && owed.api === false, `the revocation should be owed while the permission is gone: ${JSON.stringify(owed)}`);
+        await reload();
+        await sleep(1500);
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.probeRan")), "the script ran without the permission");
+        // The settings page tells the user (read-only status: it does not try to repair anything).
+        const status = await bidi.json(optionsTab, `browser.runtime.sendMessage({type:"pxxl:script-settings",action:"status"}).then(JSON.stringify)`);
+        expect(status.result?.sync?.pending === true && status.result?.available === false, `settings should show the owed revocation: ${JSON.stringify(status)}`);
+        // Granting the permission again needs a real user prompt that BiDi cannot answer, so the repair after it is
+        // covered by the unit tests and the Chromium e2e. The delete is also only "saved" until then.
+        const gone = await bridge.call("delete_modification", { id: mod.id });
+        expect(/not applied it yet/.test(textOf(gone)), `delete should say it is only saved: ${textOf(gone)}`);
+        return "revocation stays owed and is reported (saved, not applied) while the permission is gone; no run without the permission";
+      });
+    }
 
     /** Toggles the panel on `context` by sending the same message the toolbar button sends (see background togglePanel). */
     async function togglePanelVia(context, tabIdForPage) {

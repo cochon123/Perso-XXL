@@ -10,6 +10,8 @@ export const RPC = Object.freeze({
    * and answers `{configured, provider, tab: {id, url} | null, helper}`; `tab` is the tab the iframe sits in.
    */
   PANEL_OPENED: "pxxl:panel-opened",
+  /** content -> background: a page started; retry a failed update of the browser's user scripts. */
+  PAGE_LOADED: "pxxl:page-loaded",
   /**
    * panel → background → content script of the same tab (the background checks the sender is the panel page
    * and forwards `{type, id?}` with `tabs.sendMessage`). Ask for the page state, hide the panel, and drive the
@@ -39,6 +41,8 @@ export const RPC = Object.freeze({
   /** options → background: try to connect to the helper now, then answer like HELPER_STATUS. */
   HELPER_RECONNECT: "pxxl:helper-reconnect",
   /** panel → background: forget this tab's chat memory. */
+  SCRIPT_SETTINGS: "pxxl:script-settings",
+  SCRIPT_APPROVAL: "pxxl:script-approval",
   CLEAR_CHAT: "pxxl:clear-chat",
   /** panel → background: open the settings page. */
   OPEN_OPTIONS: "pxxl:open-options",

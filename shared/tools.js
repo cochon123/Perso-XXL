@@ -147,9 +147,27 @@ export const TOOLS = [
     },
   },
   {
+    name: "save_javascript",
+    runsIn: "background",
+    description:
+      "Propose a JavaScript behavior change for the open tab's exact site. Use only when the user's requested behavior needs JavaScript. " +
+      "The browser asks for approval unless the user has approved future requests for that site. The script runs on the next page load.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tabId,
+        id: { type: "string", description: "ID of a saved JavaScript change to update on this site." },
+        title: { type: "string", description: "Short title for the outcome the user asked for." },
+        description: { type: "string", description: "Explain the behavior and any page information the script reads or changes." },
+        javascript: { type: "string", description: "Self-contained page script. No network access, external scripts or extension APIs." },
+      },
+      required: ["title", "description", "javascript"],
+    },
+  },
+  {
     name: "list_modifications",
     runsIn: "background",
-    description: "List saved modifications (id, title, scope, enabled, css and rules).",
+    description: "List saved modifications (id, title, scope, enabled, css, rules and JavaScript).",
     inputSchema: {
       type: "object",
       properties: { host: { type: "string", description: "Only modifications whose scope matches this host." } },

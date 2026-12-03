@@ -373,6 +373,7 @@ export function createEngine({ document, window }) {
       saved = [];
       rejected = [];
       (mods ?? []).forEach((mod, i) => {
+        if (mod?.javascript) return;
         const result = validateModification(mod);
         if (result.ok) saved.push({ id: result.value.id ?? `unsaved-${i}`, mod: result.value });
         else rejected.push({ id: mod?.id, title: mod?.title, errors: result.errors });

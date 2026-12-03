@@ -3,7 +3,7 @@
 // See docs/ARCHITECTURE.md ("Choosing a browser").
 
 import { randomUUID } from "node:crypto";
-import { CALL_TIMEOUT_MS, EXTENSION_WAIT_MS, MSG } from "../shared/protocol.js";
+import { CALL_TIMEOUT_MS, EXTENSION_WAIT_MS, FEATURES, MSG, UPDATE_HELPER_HELP } from "../shared/protocol.js";
 import { connectToHost, listEndpoints, removeEndpoint, sendJson } from "./ipc.js";
 import { defaultContext, tokenFile } from "./paths.js";
 import { readOrCreateToken } from "./token.js";
@@ -11,7 +11,7 @@ import { readOrCreateToken } from "./token.js";
 export const NO_BROWSER_HELP =
   "Perso XXL could not reach your browser. Open your browser with the Perso XXL extension installed. " +
   'If it is installed, run "npx -y github:cochon123/Perso-XXL setup" again, then reload the extension or restart the browser. ' +
-  'If you have not installed the extension yet, get it from https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0.';
+  'If you have not installed the extension yet, get it from https://github.com/cochon123/Perso-XXL/releases/tag/v1.2.0.';
 
 const PINNED_GONE_HELP = "The browser that started this chat is no longer connected. Start a new agent session to select a browser again.";
 const POLL_MS = 400;
@@ -121,17 +121,30 @@ export class BrowserRouter {
     }
   }
 
-  /** Runs a tool in the browser and resolves with its MCP-shaped result. Throws on transport problems. */
-  async call(tool, args = {}) {
+  /**
+   * Runs a tool in the browser and resolves with its MCP-shaped result. Throws on transport problems.
+   * Aborting `signal` rejects the call and tells the host to cancel it in the browser.
+   */
+  async call(tool, args = {}, { signal } = {}) {
+    if (signal?.aborted) throw new Error("The call was cancelled.");
     const host = await this.#pickHost();
     if (!host) throw new Error(this.pinHost || this.pinInstallId ? PINNED_GONE_HELP : NO_BROWSER_HELP);
+    if (signal?.aborted) throw new Error("The call was cancelled.");
+    // A helper from before cancellation existed would ignore `cancel_call` and leave the approval open.
+    if (tool === "save_javascript" && !host.welcome?.features?.includes(FEATURES.CANCEL)) throw new Error(UPDATE_HELPER_HELP);
     const id = randomUUID();
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!this.pending.has(id)) return;
+        sendJson(host.socket, { type: MSG.CANCEL_CALL, id });
+        this.#settle(id, undefined, new Error("The call was cancelled."));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const timer = setTimeout(
         () => this.#settle(id, undefined, new Error(`The browser did not answer ${tool} within ${this.callTimeoutMs / 1000}s.`)),
         this.callTimeoutMs,
       );
-      this.pending.set(id, { resolve, reject, timer, host });
+      this.pending.set(id, { resolve, reject, timer, host, cleanup: () => signal?.removeEventListener("abort", onAbort) });
       if (!sendJson(host.socket, { type: MSG.CALL, id, tool, args })) {
         this.#settle(id, undefined, new Error("The browser extension connection is closed."));
       }
@@ -177,6 +190,7 @@ export class BrowserRouter {
     if (!call) return;
     this.pending.delete(id);
     clearTimeout(call.timer);
+    call.cleanup?.();
     if (error) call.reject(error);
     else call.resolve(result);
   }

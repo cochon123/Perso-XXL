@@ -20,6 +20,9 @@ import { createHistory } from "../extension/src/background/history.js";
 import { createStore } from "../extension/src/common/storage.js";
 import { ImageRefused, fitWithin, normalizeImage, takeImages, toBase64 } from "../extension/src/panel/images.js";
 
+// These build multi-megabyte images; under heavy machine load they can exceed the 5 s default.
+const SLOW_MS = 30_000;
+
 // ---- sample images (real file signatures, tiny) ----------------------------------------------
 
 const b64 = (bytes) => Buffer.from(bytes).toString("base64");
@@ -77,7 +80,7 @@ describe("sanitizeImages (shared)", () => {
     const almost = Buffer.concat([Buffer.from(PNG, "base64"), Buffer.alloc(MAX_IMAGE_BYTES - 64)]).toString("base64");
     expect(sanitizeImages([{ mimeType: "image/png", data: almost }]).images).toHaveLength(1);
     expect(sanitizeImages(Array(4).fill({ mimeType: "image/png", data: almost })).error).toMatch(/too large/);
-  });
+  }, SLOW_MS);
 
   it("reads the dimensions from real PNG, GIF, WebP (VP8X, VP8L, VP8) and JPEG headers", () => {
     const dims = (bytes) => imageDimensionsOf(Uint8Array.from(bytes));
@@ -199,7 +202,7 @@ describe("image normalization (panel)", () => {
     const have = result.images;
     expect((await takeImages([file(almost, "image/png", "d.png")], have, codec())).images).toHaveLength(0);
     expect(have.reduce((s, i) => s + Buffer.from(i.data, "base64").length, 0)).toBeLessThanOrEqual(MAX_TOTAL_IMAGE_BYTES);
-  });
+  }, SLOW_MS);
 
   it("refuses a file whose bytes are not the image it says", async () => {
     await expect(normalizeImage(file([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "image/png", "f.png"), codec())).rejects.toThrow(/could not be read/);

@@ -17,7 +17,8 @@ const isValidId = (id) => typeof id === "string" || (typeof id === "number" && N
 
 /**
  * Serves MCP on `input`/`output` until `input` ends.
- * `callTool(name, args)` must resolve to an MCP tool result or throw.
+ * `callTool(name, args, { signal })` must resolve to an MCP tool result or throw. `signal` aborts when the client
+ * sends `notifications/cancelled` for that request; a cancelled request is never answered (MCP spec).
  */
 export function serveMcp({ callTool, input = process.stdin, output = process.stdout }) {
   // The client may exit mid-reply (EPIPE); input closing then ends the session, so just drop the write.
@@ -28,10 +29,17 @@ export function serveMcp({ callTool, input = process.stdin, output = process.std
   const reply = (id, result) => write({ jsonrpc: "2.0", id, result });
   const fail = (id, code, message) => write({ jsonrpc: "2.0", id, error: { code, message } });
 
+  /** In-flight tools/call requests, so a cancellation notification can reach the one it names. */
+  const inflight = new Map();
+  const keyOf = (id) => `${typeof id}:${id}`;
+
   async function handle(msg) {
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) return fail(null, INVALID_REQUEST, "Invalid JSON-RPC request");
-    // A message without an id is a notification (initialized, cancelled, ...): never answered, never executed.
-    if (msg.id === undefined) return;
+    // A message without an id is a notification (initialized, cancelled, ...): never answered.
+    if (msg.id === undefined) {
+      if (msg.method === "notifications/cancelled" && isValidId(msg.params?.requestId)) inflight.get(keyOf(msg.params.requestId))?.abort();
+      return;
+    }
     if (!isValidId(msg.id)) return fail(null, INVALID_REQUEST, "Request id must be a string or a number");
     if (msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return fail(msg.id, INVALID_REQUEST, 'Invalid JSON-RPC request: expected jsonrpc "2.0" and a method');
@@ -55,20 +63,29 @@ export function serveMcp({ callTool, input = process.stdin, output = process.std
         return reply(msg.id, { tools: toMcpTools() });
       case "tools/call": {
         if (typeof params.name !== "string") return fail(msg.id, INVALID_PARAMS, "tools/call requires a tool name");
-        return reply(msg.id, await runTool(params.name, params.arguments));
+        const abort = new AbortController();
+        const key = keyOf(msg.id);
+        inflight.set(key, abort);
+        try {
+          const result = await runTool(params.name, params.arguments, abort.signal);
+          if (!abort.signal.aborted) reply(msg.id, result);
+        } finally {
+          if (inflight.get(key) === abort) inflight.delete(key);
+        }
+        return;
       }
       default:
         fail(msg.id, METHOD_NOT_FOUND, `Method not found: ${msg.method}`);
     }
   }
 
-  async function runTool(name, args) {
+  async function runTool(name, args, signal) {
     if (!TOOLS_BY_NAME[name]) return errorResult(`Unknown tool: ${name}`);
     if (args !== undefined && (typeof args !== "object" || args === null || Array.isArray(args))) {
       return errorResult("Tool arguments must be an object.");
     }
     try {
-      const result = await callTool(name, args ?? {});
+      const result = await callTool(name, args ?? {}, { signal });
       return Array.isArray(result?.content) ? result : errorResult("The extension returned a malformed result.");
     } catch (err) {
       return errorResult(err.message);
