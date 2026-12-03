@@ -30,3 +30,10 @@ ffmpeg -ss 14.2 -t 13.5 -i perso-xxl-demo.mp4 -an -vf scale=1280:720,format=yuv4
 ffmpeg -ss 14.2 -t 13.5 -i perso-xxl-demo.mp4 -an -vf scale=1280:720 -c:v libvpx-vp9 -crf 36 -b:v 0 perso-xxl-loop.webm
 ffmpeg -ss 27.2 -i perso-xxl-demo.mp4 -frames:v 1 -q:v 2 perso-xxl-demo-poster.jpg
 ```
+
+## Safety notes
+
+- `capture-agent.mjs` runs a preflight with the same flags as the real run (`--setting-sources ""`, `--strict-mcp-config`, `--tools ""`). If your Claude login comes from settings (an `apiKeyHelper` or env in `settings.json`) or from a managed policy, the preflight fails with a clear message: those settings are deliberately not loaded. Use the normal `claude` login or set `ANTHROPIC_API_KEY`.
+- Frames are recorded into a staging directory inside the temp root and moved to `$PXXL_VIDEO_WORK` only after the take passes; an aborted take is deleted. `compose.mjs` validates every take first and prints `INVALID TAKE (<name>: reason)`.
+- `node scripts/video/selftest.mjs` is a cheap dry run of the demo server allowlist, isolation, cleanup, redaction and take validation.
+- With a temp HOME, raw `mouseWheel` events make headless Chromium die, so scrolling is done with stepped `scrollBy`.

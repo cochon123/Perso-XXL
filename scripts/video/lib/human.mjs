@@ -100,12 +100,13 @@ export function createHuman({ page, browser, getPanelSession, viewport }) {
       await sleep(rnd(120, 260));
       await human.click(opts);
     },
+    /** Eased scroll in 16 ms steps. Done with scrollBy: raw mouseWheel events make headless Chromium die when it runs with a temp HOME. */
     async scroll(dy, ms = 900) {
       const steps = Math.max(1, Math.round(ms / 16));
       let done = 0;
       for (let i = 1; i <= steps; i++) {
-        const target = dy * ease(i / steps);
-        await page.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: pos.x, y: pos.y, deltaX: 0, deltaY: target - done });
+        const target = Math.round(dy * ease(i / steps));
+        if (target !== done) await page.eval(`window.scrollBy(0, ${target - done})`);
         done = target;
         await sleep(16);
       }

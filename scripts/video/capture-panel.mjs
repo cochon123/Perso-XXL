@@ -5,6 +5,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sleep } from "./lib/cdp.mjs";
 import { createStage } from "./lib/stage.mjs";
+import { runCleanup } from "./lib/isolation.mjs";
 import { redactDeep } from "./lib/redact.mjs";
 
 const PROMPT_A = "Hide the ads, Shorts, cookie banner and the newsletter popup, and make the site dark with a pink accent.";
@@ -157,10 +158,19 @@ try {
   console.error("CAPTURE FAILED:", String(err.message ?? err));
   console.error(await stage.panelTranscript().catch(() => ""));
 } finally {
-  const index = await stage.stopRec().catch((e) => console.error(String(e.message ?? e)));
-  await writeFile(join(stage.recDir ?? "/tmp", "transcripts.json"), JSON.stringify(redactDeep({ failed: Boolean(failed), transcripts, timings }), null, 1)).catch(() => {});
-  console.log("frames:", index?.frames?.length, "timings(ms):", JSON.stringify(timings));
-  console.log("transcripts:\n", JSON.stringify(redactDeep(transcripts), null, 1));
+  try {
+    const index = await stage.stopRec();
+    console.log("frames:", index?.frames?.length, "timings(ms):", JSON.stringify(timings));
+    console.log("transcripts:\n", JSON.stringify(redactDeep(transcripts), null, 1));
+    if (!failed && !stage.marks.some((m) => m.name === "end")) failed = new Error("the take did not reach its end");
+    // Frames reach WORK only after the take passed: an aborted take (possibly showing an error) is deleted.
+    if (failed) await stage.discardRec();
+    else await stage.commitRec({ "transcripts.json": JSON.stringify(redactDeep({ failed: false, transcripts, timings }), null, 1) });
+  } catch (err) {
+    failed = failed ?? err;
+    console.error("SAVING THE TAKE FAILED:", String(err.message ?? err));
+    await stage.discardRec().catch(() => {});
+  }
   try {
     await stage.close();
   } catch (err) {
@@ -168,4 +178,6 @@ try {
     console.error("CLEANUP FAILED:", err.message);
   }
 }
+if (failed) console.error("FAILED:", String(failed.message ?? failed));
+await runCleanup();
 process.exit(failed ? 1 : 0);

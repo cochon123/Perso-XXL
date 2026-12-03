@@ -3,6 +3,7 @@
 // page is scrolled. No extension involved, no model.
 // Output: $PXXL_VIDEO_WORK/problem/{frames,marks.json}
 import { sleep } from "./lib/cdp.mjs";
+import { runCleanup } from "./lib/isolation.mjs";
 import { createStage } from "./lib/stage.mjs";
 
 const stage = await createStage();
@@ -31,11 +32,19 @@ try {
   await human.scroll(330, 1500);
   await sleep(300);
   stage.mark("end");
+  stage.mark("done");
 } catch (err) {
   console.error("CAPTURE FAILED:", String(err.message ?? err));
   process.exitCode = 1;
 } finally {
-  await stage.stopRec().catch(() => {});
+  try {
+    await stage.stopRec();
+    if (process.exitCode) await stage.discardRec();
+    else await stage.commitRec();
+  } catch (err) {
+    console.error("SAVING THE TAKE FAILED:", String(err.message ?? err));
+    process.exitCode = 1;
+  }
   try {
     await stage.close();
   } catch (err) {
@@ -43,3 +52,4 @@ try {
     process.exitCode = 1;
   }
 }
+await runCleanup();

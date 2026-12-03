@@ -9,11 +9,13 @@ import { join } from "node:path";
 import { renderOverlay, renderStill, OVERLAY_DIR } from "./lib/frames.mjs";
 import { FPS, FULL, SPLIT, composeScene, ff, loadTake, makeClip, stillVideo } from "./lib/media.mjs";
 import { WORK } from "./lib/stage.mjs";
+import { validateTakes } from "./lib/takes.mjs";
 import { pathToFileURL } from "node:url";
 
 const argv = process.argv.slice(2);
 const flag = (n) => argv.includes(n);
 const OUT = argv.includes("--out") ? argv[argv.indexOf("--out") + 1] : "/tmp/pxxl-video";
+validateTakes(); // before any Chromium, FFmpeg or output directory work
 const BUILD = join(WORK, "build");
 await mkdir(BUILD, { recursive: true });
 await mkdir(OUT, { recursive: true });

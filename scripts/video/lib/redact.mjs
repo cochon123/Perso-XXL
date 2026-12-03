@@ -1,6 +1,7 @@
-// Removes anything key-shaped from text that gets saved to disk.
+// Removes anything key-shaped from text that gets saved to disk or printed.
 const PATTERNS = [
-  /sk-[A-Za-z0-9_-]{3,}(?:-[A-Za-z0-9_-]+)*/g, // sk-..., sk-or-v1-..., sk-ant-...
+  /\bsk-[A-Za-z0-9_-]{3,}/g, // sk-..., sk-or-v1-..., sk-ant-... (the key characters include dashes)
+  /\b(?:api[_-]?key|token|secret|authorization|password)\b["']?\s*[:=]\s*["']?(?:Bearer\s+)?[^\s"',}]{6,}/gi,
   /\bnvapi-[A-Za-z0-9_-]{8,}/g,
   /\bAIza[0-9A-Za-z_-]{20,}/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi,

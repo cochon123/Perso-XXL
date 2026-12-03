@@ -36,7 +36,7 @@ export class Cdp {
       for (const fns of this.waiters ?? []) fns(new Error(`CDP connection closed (${why})`));
     };
     this.waiters = new Set();
-    this.ws.onclose = () => failAll("socket closed");
+    this.ws.onclose = (e) => failAll(`socket closed, code ${e.code} ${e.reason ?? ""}`);
     this.ws.onmessage = (ev) => {
       const m = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString());
       if (m.id && this.pending.has(m.id)) {

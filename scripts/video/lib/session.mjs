@@ -60,14 +60,14 @@ export async function createSession({ build = false } = {}) {
     PERSO_XXL_CHROME_USER_DATA_DIR: profileDir,
   };
   let child = null;
-  let removed = false;
-  const removeRoot = async () => {
-    if (removed) return;
-    removed = true;
-    await stopChild(child);
-    await removeTree(root);
-    if (existsSync(root)) throw new Error(`temp directory ${root} could not be deleted (it may hold the API key in extension storage)`);
-  };
+  let removing = null;
+  /** One cleanup promise: every caller (signal handler, finally block) awaits the same work. */
+  const removeRoot = () =>
+    (removing ??= (async () => {
+      await stopChild(child);
+      await removeTree(root);
+      if (existsSync(root)) throw new Error(`temp directory ${root} could not be deleted (it may hold the API key in extension storage)`);
+    })());
   onCleanup(`session ${root}`, removeRoot);
   assertIsolated(root, env0, [join(profileDir, "NativeMessagingHosts"), ...Object.values(dirs)]);
   await mkdir(join(root, "claude"), { recursive: true });
@@ -98,10 +98,15 @@ export async function createSession({ build = false } = {}) {
       `--host-resolver-rules=MAP ${DEMO_HOST} 127.0.0.1`,
       "--force-device-scale-factor=1.4",
       "--window-size=1152,790",
+      "--disable-breakpad", // with a temp HOME the crash handler stalls the browser on the first scroll (then the DevTools sockets drop)
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe"], env: browserEnv },
   );
+  // Drain stderr: an unread pipe fills up (64 KB) and then blocks Chromium. Keep only a short tail for diagnostics.
+  let stderrTail = "";
+  child.stderr.on("data", (d) => (stderrTail = (stderrTail + d).slice(-2000)));
+  child.on("exit", (code, signal) => process.env.PXXL_VIDEO_DEBUG && console.error(`chromium exited code=${code} signal=${signal}`));
   const port = await waitFor(async () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Chromium exited early (${child.exitCode ?? child.signalCode})`);
     return Number((await readFile(join(profileDir, "DevToolsActivePort"), "utf8")).split("\n")[0]);

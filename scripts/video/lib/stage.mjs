@@ -1,6 +1,6 @@
 // Shared scene plumbing for the capture scripts: a recorded tab with a human pointer and the panel attached.
 import { readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,17 +68,34 @@ export async function createStage() {
       await waitFor(() => page.eval("!!document.querySelector('.video-card')"), 15_000);
       await human.reshow();
     },
+    /** Frames go to a staging dir inside the temp root; they reach WORK only through commitRec() after validation. */
     async startRec(name) {
-      const dir = join(WORK, name);
-      await mkdir(dir, { recursive: true });
-      stage.recDir = dir;
-      stage.rec = await startRecording(page, join(dir, "frames"), { width: 1600, height: 900, quality: 82 });
+      stage.recName = name;
+      stage.recDir = join(session.root, "staging", name);
+      await mkdir(stage.recDir, { recursive: true });
+      stage.rec = await startRecording(page, join(stage.recDir, "frames"), { width: 1600, height: 900, quality: 82 });
       stage.mark("rec:start");
     },
     async stopRec() {
+      if (!stage.rec) return null;
       const index = await stage.rec.stop();
+      stage.rec = null;
       await writeFile(join(stage.recDir, "marks.json"), JSON.stringify(stage.marks, null, 1));
       return index;
+    },
+    /** Moves a finished, validated take from staging into WORK/<name> (replacing the old take). `files` are extra {name: text}. */
+    async commitRec(files = {}) {
+      const dest = join(WORK, stage.recName);
+      for (const [name, text] of Object.entries(files)) await writeFile(join(stage.recDir, name), text);
+      await mkdir(WORK, { recursive: true });
+      await rm(dest, { recursive: true, force: true });
+      await cp(stage.recDir, dest, { recursive: true });
+      await rm(stage.recDir, { recursive: true, force: true });
+      return dest;
+    },
+    /** Aborted take: the staged frames (which may show an error) are deleted. */
+    async discardRec() {
+      if (stage.recDir) await rm(stage.recDir, { recursive: true, force: true });
     },
     // ---------------------------------------------------------------- panel
     async openPanel() {
@@ -87,6 +104,8 @@ export async function createStage() {
       stage.panelOrigin = `chrome-extension://${new URL(target.url).host}`;
       panelSession = (await browser.send("Target.attachToTarget", { targetId: target.targetId, flatten: true })).sessionId;
       await waitFor(() => stage.pe("document.readyState === 'complete' && !!document.querySelector('.panel')"), 15_000, 200);
+      // If a provider error ever shows up, keep its text out of the recorded frames (the take is aborted anyway).
+      await stage.pe(`document.head.append(Object.assign(document.createElement("style"), { textContent: ".bubble.error, .command { visibility: hidden !important; }" })), true`);
       await human.reshow();
     },
     pe: (expr, opts) => browser.eval(expr, panelSession, opts),
@@ -135,25 +154,25 @@ export async function createStage() {
       if (n > 0) throw new Error(`run ${label}: the panel showed an error bubble (text not saved); fix the provider/key and record again`);
     },
     panelTranscript: () => stage.pe("[...document.querySelectorAll('.bubble, .activity, .error')].map(e => e.className.split(' ').join('.') + ': ' + (e.classList.contains('error') ? '[error bubble, text withheld]' : e.textContent.trim().slice(0, 200))).join('\\n')").then(redact),
-    /** Idempotent. Always deletes the temp profile and home; throws if that failed. */
-    async close() {
-      if (stage.closed) return;
-      stage.closed = true;
-      stage.rec = null;
-      try {
-        await human.keycaps([]);
-      } catch {}
-      browser.close();
-      page.close();
-      const errors = [];
-      for (const fn of [() => session.cleanup(), () => demo.close()]) {
+    /** Idempotent: every call awaits the same cleanup. Always deletes the temp profile and home; throws if that failed. */
+    close() {
+      return (stage.closing ??= (async () => {
+        stage.rec = null;
         try {
-          await fn();
-        } catch (err) {
-          errors.push(err.message);
+          await human.keycaps([]);
+        } catch {}
+        browser.close();
+        page.close();
+        const errors = [];
+        for (const fn of [() => session.cleanup(), () => demo.close()]) {
+          try {
+            await fn();
+          } catch (err) {
+            errors.push(err.message);
+          }
         }
-      }
-      if (errors.length) throw new Error(errors.join("; "));
+        if (errors.length) throw new Error(errors.join("; "));
+      })());
     },
   };
   return stage;
