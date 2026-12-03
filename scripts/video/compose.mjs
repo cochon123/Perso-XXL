@@ -268,7 +268,7 @@ items.push({
   points: [
     { icon: "undo", title: "Undo in one click", sub: "Switch off or delete any change, any time." },
     { icon: "site", title: "Saved per site", sub: "Comes back on every visit, only where you made it." },
-    { icon: "shield", title: "Nothing runs without you", sub: "Only when you ask. No AI code ever runs in your pages." },
+    { icon: "shield", title: "Nothing runs without you", sub: "Only when you ask. AI-written JavaScript is off unless you approve a site." },
     { icon: "code", title: "Open source", sub: "MIT licensed. No analytics. Your API key stays in your browser." },
   ],
 });
