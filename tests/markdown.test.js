@@ -82,6 +82,88 @@ describe("markdown: inline", () => {
   });
 });
 
+describe("markdown: regressions", () => {
+  it("keeps hashes that are part of a heading's text", () => {
+    expect(html("# Use C#")).toBe("<p><strong>Use C#</strong></p>");
+    expect(html("## Title ##")).toBe("<p><strong>Title</strong></p>");
+    expect(html("# Left" + " ".repeat(512) + "Right")).toBe(`<p><strong>Left${" ".repeat(512)}Right</strong></p>`);
+  });
+
+  it("only closes a fence on a line of backticks", () => {
+    expect(html("```text\n```js\nexample\n```")).toBe("<pre><code>```js\nexample</code></pre>");
+    expect(html("```a\n```b\nx")).toBe("<p>```a<br>```b<br>x</p>");
+  });
+
+  it("does not stack-overflow on a huge line of code spans", () => {
+    const nodes = parseMarkdown("`x` ".repeat(75000));
+    expect(nodes[0].children.length).toBe(150000 - 1);
+  });
+
+  it("leaves globs, paths and URLs alone", () => {
+    expect(html("Use src/*.js and tests/*.js")).toBe("<p>Use src/*.js and tests/*.js</p>");
+    expect(html("see **/*.js and *.ts, *.md")).toBe("<p>see **/*.js and *.ts, *.md</p>");
+    expect(html("https://example.com/_assets_/index")).toBe("<p>https://example.com/_assets_/index</p>");
+  });
+
+  it("does not close emphasis inside a code span", () => {
+    expect(html("**Use `foo**bar` now**")).toBe("<p><strong>Use <code>foo**bar</code> now</strong></p>");
+  });
+
+  it("applies flanking rules: no space inside the markers", () => {
+    expect(html("2 * 3 * 4 and ** x **")).toBe("<p>2 * 3 * 4 and ** x **</p>");
+    expect(html("*a *b* c*")).toBe("<p><em>a <em>b</em> c</em></p>");
+  });
+
+  it("honors the start number of an ordered list", () => {
+    const box = document.createElement("div");
+    box.append(markdownToDom("3. Restart\n4. Open"));
+    expect(box.querySelector("ol").start).toBe(3);
+    expect(box.querySelectorAll("li").length).toBe(2);
+    box.replaceChildren(markdownToDom("1. a"));
+    expect(box.querySelector("ol").hasAttribute("start")).toBe(false);
+  });
+
+  it("keeps a CSS rule that starts with * as text", () => {
+    expect(html("* { color: red; }")).toBe("<p>* { color: red; }</p>");
+    expect(html("* real item")).toBe("<ul><li>real item</li></ul>");
+  });
+
+  it("puts inline code in pre-wrap CSS (spaces survive)", () => {
+    expect(html("`a   b`")).toBe("<p><code>a   b</code></p>");
+  });
+});
+
+describe("markdown: performance (100 KB adversarial inputs)", () => {
+  const KB100 = 100_000;
+  const repeat = (unit) => unit.repeat(Math.ceil(KB100 / unit.length));
+  const inputs = {
+    "long space runs in headings": `# Left${" ".repeat(KB100)}Right`,
+    "many headings with spaces": repeat("#" + " ".repeat(50) + "x" + " ".repeat(50) + "#\n"),
+    "unmatched *name": repeat("*name "),
+    "unmatched _name": repeat("_name "),
+    "unmatched **name": repeat("**name "),
+    "unmatched [": repeat("[a "),
+    "nested [[[": "[".repeat(KB100),
+    "[ with a far ]": "[".repeat(KB100) + "](" + "a".repeat(KB100),
+    "unmatched backticks": repeat("`a "),
+    "backtick runs": "`".repeat(KB100),
+    "stars": "*".repeat(KB100),
+    "unclosed fences": repeat("```a\n"),
+    "paired fences": repeat("```\nx\n```\n"),
+    "alternating fence info": repeat("```text\n```js\n"),
+    "huge line of spans": repeat("`x` "),
+    "list items": repeat("- *a **b\n"),
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(`parses ${name} quickly`, () => {
+      const start = performance.now();
+      parseMarkdown(text);
+      expect(performance.now() - start).toBeLessThan(250);
+    });
+  }
+});
+
 describe("markdown: safety", () => {
   it("keeps HTML and script tags as literal text", () => {
     const box = document.createElement("div");

@@ -254,6 +254,7 @@ button {
   background: var(--bg);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.9em;
+  white-space: pre-wrap; /* keep the spaces the model wrote */
 }
 
 .bubble.markdown pre {
@@ -269,6 +270,7 @@ button {
   padding: 0;
   background: none;
   font-size: 12px;
+  white-space: inherit;
 }
 
 .bubble.error {
