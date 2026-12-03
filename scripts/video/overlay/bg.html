@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Perso XXL backdrop</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; font-family: system-ui, "Noto Sans", sans-serif; }
+  body { background: radial-gradient(1300px 760px at 50% 55%, rgba(255,45,122,.16), rgba(13,6,16,0) 70%), radial-gradient(900px 600px at 90% 0%, rgba(120,60,255,.14), rgba(13,6,16,0) 70%), #0d0610; position: relative; }
+  .win { position: absolute; border-radius: 14px 14px 0 0; background: #1b1420; box-shadow: 0 40px 120px rgba(0,0,0,.65), 0 0 0 1.5px rgba(255,255,255,.1), 0 0 90px rgba(255,45,122,.14); }
+  .bar { position: absolute; left: 0; right: 0; top: 0; height: 36px; display: flex; align-items: center; padding: 0 14px; gap: 8px; }
+  .bar i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; display: block; }
+  .bar i:nth-child(2) { background: #febc2e; } .bar i:nth-child(3) { background: #28c840; }
+  .url { position: absolute; left: 50%; top: 5px; transform: translateX(-50%); height: 26px; min-width: 380px; padding: 0 16px; border-radius: 99px; background: #0d0610; color: #cdbfc8; font-size: 14px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .url:before { content: ""; width: 9px; height: 9px; border-radius: 50%; border: 2px solid #8f7f89; }
+  .ext { position: absolute; right: 14px; top: 6px; width: 24px; height: 24px; border-radius: 7px; }
+</style>
+</head>
+<body>
+<script>
+  const q = new URLSearchParams(location.search);
+  const L = JSON.parse(q.get("layout") || "null");
+  if (L) {
+    const w = document.createElement("div");
+    w.className = "win";
+    Object.assign(w.style, { left: L.x + "px", top: L.y + "px", width: L.w + "px", height: L.h + "px" });
+    w.innerHTML = `<div class="bar"><i></i><i></i><i></i><div class="url">${q.get("url") || "lumeo.test"}</div><img class="ext" src="../../../site/perso-xxl-logo.png" alt=""></div>`;
+    document.body.appendChild(w);
+  }
+</script>
+</body>
+</html>

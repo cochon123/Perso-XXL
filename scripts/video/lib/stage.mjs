@@ -1,0 +1,137 @@
+// Shared scene plumbing for the capture scripts: a recorded tab with a human pointer and the panel attached.
+import { readFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { sleep, waitFor } from "./cdp.mjs";
+import { createHuman } from "./human.mjs";
+import { startRecording } from "./recorder.mjs";
+import { createSession, startDemoServer } from "./session.mjs";
+
+export const VIEWPORT = { width: 1152, height: 648 };
+export const DSF = 1.4;
+export const WORK = process.env.PXXL_VIDEO_WORK ?? join(homedir(), ".cache", "pxxl-video-work");
+const ENV_FILE = process.env.PXXL_ENV_FILE ?? "/home/cochon/Documents/Project/Perso-XXL/.env";
+
+/** The OpenRouter key, read from the .env file. Never printed or logged. */
+export function readOpenRouterKey() {
+  const m = /^OPENROUTER_API_KEY=(.*)$/m.exec(readFileSync(ENV_FILE, "utf8"));
+  if (!m) throw new Error("OPENROUTER_API_KEY missing");
+  return m[1].trim().replace(/^["']|["']$/g, "");
+}
+
+export async function createStage() {
+  const demo = await startDemoServer();
+  const session = await createSession();
+  const { cdp: page } = await session.openTab(demo.url);
+  await page.send("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, deviceScaleFactor: DSF, mobile: false });
+  await page.send("Page.bringToFront");
+  const browser = await session.browserCdp();
+  let panelSession = null;
+  const human = createHuman({ page, browser, getPanelSession: () => panelSession, viewport: VIEWPORT });
+  const stage = {
+    demo, session, page, browser, human, marks: [], rec: null,
+    tabId: null,
+    get panelSession() {
+      return panelSession;
+    },
+    mark(name, extra = {}) {
+      const m = { name, t: Date.now(), ...extra };
+      stage.marks.push(m);
+      console.log(`  [mark] ${name}`);
+      return m;
+    },
+    async init() {
+      await page.eval("document.readyState === 'complete'");
+      await waitFor(() => page.eval("!!document.querySelector('.video-card')"), 15_000);
+      await human.setup();
+      stage.tabId = await session.workerEval(`chrome.tabs.query({}).then(ts => ts.find(t => t.url.includes("${demo.url}")).id)`);
+    },
+    /** Settings are written through the extension's own storage; the key never leaves this process. */
+    async useOpenRouter() {
+      const key = readOpenRouterKey();
+      await session.workerEval(`chrome.storage.local.set({ settings: { provider: "openrouter", baseUrl: "", apiKey: ${JSON.stringify(key)}, model: "openai/gpt-6-luna" } }).then(() => true)`);
+    },
+    async useClaude() {
+      await session.workerEval(`chrome.storage.local.set({ settings: { provider: "claude", baseUrl: "", apiKey: "", model: "" } }).then(() => true)`);
+    },
+    resetMods: () => session.workerEval(`chrome.storage.local.set({ modifications: {} }).then(() => true)`),
+    async reload() {
+      const loaded = page.waitEvent("Page.loadEventFired", 20_000);
+      await page.send("Page.reload", { ignoreCache: true });
+      await loaded;
+      await waitFor(() => page.eval("!!document.querySelector('.video-card')"), 15_000);
+      await human.reshow();
+    },
+    async startRec(name) {
+      const dir = join(WORK, name);
+      await mkdir(dir, { recursive: true });
+      stage.recDir = dir;
+      stage.rec = await startRecording(page, join(dir, "frames"), { width: 1600, height: 900, quality: 82 });
+      stage.mark("rec:start");
+    },
+    async stopRec() {
+      const index = await stage.rec.stop();
+      await writeFile(join(stage.recDir, "marks.json"), JSON.stringify(stage.marks, null, 1));
+      return index;
+    },
+    // ---------------------------------------------------------------- panel
+    async openPanel() {
+      await session.workerEval(`chrome.tabs.sendMessage(${stage.tabId}, { type: "pxxl:toggle-panel" }).then(() => "ok")`);
+      const target = await waitFor(async () => (await browser.send("Target.getTargets")).targetInfos.find((t) => t.type === "iframe" && /panel\/panel\.html/.test(t.url)), 15_000, 200);
+      stage.panelOrigin = `chrome-extension://${new URL(target.url).host}`;
+      panelSession = (await browser.send("Target.attachToTarget", { targetId: target.targetId, flatten: true })).sessionId;
+      await waitFor(() => stage.pe("document.readyState === 'complete' && !!document.querySelector('.panel')"), 15_000, 200);
+      await human.reshow();
+    },
+    pe: (expr, opts) => browser.eval(expr, panelSession, opts),
+    /** Centre of a panel element in page (viewport) coordinates. */
+    async panelPoint(selector, nth = 0) {
+      await waitFor(() => stage.pe(`(() => { const e = document.querySelectorAll(${JSON.stringify(selector)})[${nth}]; if (!e) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`), 8000, 100);
+      await sleep(120); // let a resize/animation settle
+      const r = JSON.parse(await stage.pe(`(() => { const e = document.querySelectorAll(${JSON.stringify(selector)})[${nth}]; if (!e) return "null"; const r = e.getBoundingClientRect(); return JSON.stringify({ x: r.x, y: r.y, w: r.width, h: r.height, iw: innerWidth, ih: innerHeight }); })()`));
+      if (!r) throw new Error(`panel element not found: ${selector}`);
+      return { x: VIEWPORT.width - 16 - r.iw + r.x + r.w / 2, y: VIEWPORT.height - 16 - r.ih + r.y + r.h / 2, w: r.w, h: r.h };
+    },
+    /** Move the pointer to a panel element and click it. `viaDom`: the click itself is dispatched in the panel
+     *  (headless Chromium does not route a CDP mouse press into the panel while the picker has the page focused);
+     *  the pointer, its press animation and the product's own click handler are the same. */
+    async clickPanel(selector, nth = 0, { viaDom = false } = {}) {
+      const p = await stage.panelPoint(selector, nth);
+      await human.moveTo(p.x + (Math.random() - 0.5) * Math.min(p.w * 0.4, 8), p.y + (Math.random() - 0.5) * Math.min(p.h * 0.4, 6));
+      await sleep(180);
+      if (!viaDom) return human.click();
+      await page.eval(`window.__pxc.down(), window.__pxc.ripple()`);
+      await sleep(90);
+      await stage.pe(`document.querySelectorAll(${JSON.stringify(selector)})[${nth}].click(), true`, { userGesture: true });
+      await page.eval(`window.__pxc.up()`);
+    },
+    async typeInPanel(text, { label, ...opts } = {}) {
+      await stage.clickPanel("textarea.input");
+      await sleep(300);
+      if (label) stage.mark(`${label}:type-start`);
+      await human.type(text, opts);
+    },
+    /** Press Send with the mouse and wait for the run to finish. Returns how long it ran (ms). */
+    async sendAndWait(label, { timeoutMs = 300_000 } = {}) {
+      await sleep(450);
+      await stage.clickPanel(".icon-btn.send");
+      const t0 = Date.now();
+      stage.mark(`${label}:send`);
+      await waitFor(() => stage.pe("(() => { const b = document.querySelector('.icon-btn.stop'); return !!b && !b.hidden; })()"), 20_000, 100).catch(() => {});
+      await waitFor(() => stage.pe("(() => { const b = document.querySelector('.icon-btn.stop'); return !b || b.hidden; })()"), timeoutMs, 400);
+      stage.mark(`${label}:done`);
+      return Date.now() - t0;
+    },
+    panelTranscript: () => stage.pe("[...document.querySelectorAll('.bubble, .activity, .error')].map(e => e.className.split(' ')[0] + ': ' + e.textContent.trim().slice(0, 200)).join('\\n')"),
+    async close() {
+      stage.rec = null;
+      human.keycaps([]);
+      browser.close();
+      page.close();
+      await session.cleanup();
+      await demo.close();
+    },
+  };
+  return stage;
+}

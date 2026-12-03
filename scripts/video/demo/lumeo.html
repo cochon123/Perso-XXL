@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumeo - Watch what matters</title>
+<style>
+  :root { color-scheme: light; --ink: #14151a; --mut: #5d6170; --line: #e6e8ee; --bg: #f6f7fb; --card: #fff; --brand: #3b5bfd; }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: auto; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: var(--ink); background: var(--bg); }
+  a { color: inherit; text-decoration: none; }
+
+  #promo-bar { position: sticky; top: 0; z-index: 30; height: 38px; display: flex; align-items: center; justify-content: center; gap: 14px; background: linear-gradient(90deg, #ff8a00, #ff3d6e 55%, #8a2be2); color: #fff; font-size: 14px; font-weight: 600; }
+  #promo-bar .cta { background: #fff; color: #c2185b; border-radius: 99px; padding: 4px 12px; font-size: 12px; font-weight: 800; }
+  #promo-bar .x { position: absolute; right: 14px; opacity: .8; }
+
+  .topbar { position: sticky; top: 38px; z-index: 20; height: 56px; display: flex; align-items: center; gap: 18px; padding: 0 18px; background: #fff; border-bottom: 1px solid var(--line); }
+  .logo { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 20px; letter-spacing: -.02em; }
+  .logo i { width: 26px; height: 26px; border-radius: 8px; background: conic-gradient(from 200deg, #3b5bfd, #7c4dff, #00c2ff, #3b5bfd); display: block; }
+  .search { flex: 1; max-width: 460px; height: 36px; border: 1px solid #d5d8e2; border-radius: 99px; padding: 0 16px; display: flex; align-items: center; color: #8a8fa0; font-size: 14px; background: #fafbff; }
+  .top-actions { margin-left: auto; display: flex; align-items: center; gap: 12px; font-size: 13px; font-weight: 700; }
+  .btn-premium { background: #14151a; color: #ffd36b; padding: 8px 14px; border-radius: 99px; }
+  .avatar { width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg, #ffb199, #ff0844); }
+
+  .layout { display: flex; }
+  .sidebar { width: 176px; flex: none; padding: 14px 10px; }
+  .sidebar a { display: block; padding: 9px 12px; border-radius: 10px; font-size: 14px; font-weight: 600; }
+  .sidebar a.on { background: #e8ecff; color: var(--brand); }
+  .sidebar h4 { margin: 18px 12px 6px; font-size: 11px; letter-spacing: .08em; color: #8a8fa0; text-transform: uppercase; }
+  .side-ad { margin: 18px 6px 0; padding: 14px; border-radius: 14px; background: linear-gradient(160deg, #fff4d6, #ffd9e6); border: 1px solid #f3cfe0; font-size: 12px; line-height: 1.35; }
+  .side-ad b { display: block; font-size: 14px; margin: 4px 0 8px; }
+  .side-ad .tag, .ad-card .tag, .ad-banner .tag { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: #8a6a00; font-weight: 800; }
+  .side-ad .go { display: inline-block; background: #14151a; color: #fff; padding: 6px 12px; border-radius: 99px; font-weight: 700; font-size: 12px; }
+
+  main { flex: 1; min-width: 0; padding: 14px 18px 120px 6px; }
+  .section-title { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 800; margin: 4px 0 10px; letter-spacing: -.01em; }
+  .section-title .pill { font-size: 10px; background: #ff3d3d; color: #fff; border-radius: 6px; padding: 2px 6px; letter-spacing: .06em; }
+
+  #shorts-shelf { margin-bottom: 18px; }
+  .shorts-row { display: flex; gap: 12px; overflow: hidden; }
+  .short-card { width: 148px; height: 236px; flex: none; border-radius: 16px; position: relative; overflow: hidden; color: #fff; }
+  .short-card svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .short-card span { position: absolute; left: 10px; right: 10px; bottom: 10px; font-size: 13px; font-weight: 700; line-height: 1.2; text-shadow: 0 1px 6px rgba(0,0,0,.45); }
+
+  .ad-banner { margin: 6px 0 18px; height: 78px; border-radius: 14px; display: flex; align-items: center; gap: 18px; padding: 0 22px; background: repeating-linear-gradient(135deg, #fff8e1 0 14px, #fff2c2 14px 28px); border: 1px dashed #e0b000; }
+  .ad-banner b { font-size: 20px; letter-spacing: -.01em; }
+  .ad-banner .go { margin-left: auto; background: #00a86b; color: #fff; padding: 9px 16px; border-radius: 8px; font-weight: 800; font-size: 13px; }
+
+  .feed { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px 16px; }
+  .video-card .thumb { display: block; position: relative; aspect-ratio: 16 / 9; border-radius: 14px; overflow: hidden; }
+  .video-card .thumb svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .video-card .dur { position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.78); color: #fff; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 6px; }
+  .video-card .meta { display: flex; gap: 10px; padding: 10px 2px 0; }
+  .video-card .av { width: 34px; height: 34px; border-radius: 50%; flex: none; }
+  .video-card h3 { margin: 0 0 3px; font-size: 14.5px; line-height: 1.3; font-weight: 700; }
+  .video-card .channel { font-size: 12.5px; color: var(--mut); font-weight: 600; }
+  .video-card .stats { font-size: 12px; color: #8a8fa0; margin-top: 1px; }
+
+  .ad-card { border-radius: 14px; background: #fffbe8; border: 1px dashed #e0b000; padding: 10px; }
+  .ad-card .art { aspect-ratio: 16 / 9; border-radius: 10px; display: grid; place-items: center; color: #fff; font-weight: 900; font-size: 24px; letter-spacing: -.02em; }
+  .ad-card h3 { margin: 8px 2px 2px; font-size: 14.5px; }
+  .ad-card .go { display: inline-block; margin: 4px 2px 0; background: #14151a; color: #fff; padding: 6px 12px; border-radius: 99px; font-weight: 700; font-size: 12px; }
+
+  #newsletter { position: fixed; z-index: 25; bottom: 14px; left: 440px; width: 288px; padding: 16px; background: #fff; border-radius: 16px; border: 1px solid var(--line); box-shadow: 0 18px 50px rgba(20,21,26,.28); }
+  #newsletter h5 { margin: 0 0 4px; font-size: 16px; letter-spacing: -.01em; }
+  #newsletter p { margin: 0 0 10px; font-size: 12.5px; color: var(--mut); line-height: 1.35; }
+  #newsletter .field { height: 34px; border: 1px solid #d5d8e2; border-radius: 8px; padding: 0 10px; display: flex; align-items: center; color: #9aa0b2; font-size: 13px; margin-bottom: 8px; }
+  #newsletter .join { display: block; text-align: center; background: var(--brand); color: #fff; padding: 9px; border-radius: 8px; font-weight: 800; font-size: 13px; }
+  #newsletter .x { position: absolute; top: 8px; right: 12px; color: #8a8fa0; font-size: 18px; }
+
+  #cookie-bar { position: fixed; z-index: 28; left: 14px; bottom: 14px; width: 410px; padding: 14px 16px; background: #14151a; color: #e9ebf5; border-radius: 14px; font-size: 12.5px; line-height: 1.4; box-shadow: 0 12px 40px rgba(0,0,0,.35); }
+  #cookie-bar b { color: #fff; font-size: 14px; display: block; margin-bottom: 3px; }
+  #cookie-bar .row { display: flex; gap: 8px; margin-top: 10px; }
+  #cookie-bar .row span { padding: 7px 12px; border-radius: 8px; font-weight: 800; font-size: 12px; border: 1px solid #4a4e60; }
+  #cookie-bar .row span.ok { background: #fff; color: #14151a; border-color: #fff; }
+</style>
+</head>
+<body>
+  <div id="promo-bar"><span>Lumeo Premium: 3 months for $0.99. Limited offer!</span><span class="cta">Claim offer</span><span class="x">&#x2715;</span></div>
+  <header class="topbar">
+    <a class="logo" href="#"><i></i>Lumeo</a>
+    <div class="search">Search videos, channels and more</div>
+    <div class="top-actions"><span>Create</span><span class="btn-premium">Go Premium</span><span class="avatar"></span></div>
+  </header>
+  <div class="layout">
+    <nav class="sidebar" aria-label="Guide">
+      <a class="on" href="#">Home</a>
+      <a href="#">Explore</a>
+      <a href="#">Subscriptions</a>
+      <a href="#">Library</a>
+      <h4>Following</h4>
+      <a href="#">Nova Kitchen</a>
+      <a href="#">Gear Garage</a>
+      <a href="#">Trailhead</a>
+      <div class="side-ad"><span class="tag">Sponsored</span><b>Cloudly Hosting</b>Fast sites in one click.<br><br><span class="go">Try free</span></div>
+    </nav>
+    <main>
+      <section id="shorts-shelf" aria-label="Shorts">
+        <div class="section-title"><span class="pill">SHORTS</span> Quick bites for your brain</div>
+        <div class="shorts-row" id="shorts-row"></div>
+      </section>
+      <aside class="ad-banner" aria-label="Advertisement"><div><span class="tag">Sponsored</span><br><b>Cloudly: host your videos anywhere</b></div><span class="go">Learn more</span></aside>
+      <div class="section-title">Recommended for you</div>
+      <div class="feed" id="feed"></div>
+    </main>
+  </div>
+
+  <aside id="newsletter" role="dialog" aria-label="Newsletter">
+    <span class="x">&#x2715;</span>
+    <h5>Never miss a video!</h5>
+    <p>Join 2 million viewers and get our top picks in your inbox every day.</p>
+    <div class="field">you@example.com</div>
+    <span class="join">Subscribe now</span>
+  </aside>
+  <div id="cookie-bar" role="region" aria-label="Cookies">
+    <b>We value your privacy</b>
+    We and our 412 partners use cookies to personalise content and ads. Accept to continue enjoying Lumeo.
+    <div class="row"><span class="ok">Accept all</span><span>Manage choices</span><span>Reject</span></div>
+  </div>
+
+<script>
+  const palettes = [
+    ["#ff9a8b", "#ff6a88"], ["#4facfe", "#00f2fe"], ["#a18cd1", "#fbc2eb"], ["#f6d365", "#fda085"],
+    ["#43e97b", "#38f9d7"], ["#fa709a", "#fee140"], ["#667eea", "#764ba2"], ["#30cfd0", "#330867"],
+    ["#f093fb", "#f5576c"], ["#5ee7df", "#b490ca"], ["#ff758c", "#ff7eb3"], ["#13547a", "#80d0c7"],
+  ];
+  function art(i, w = 320, h = 180) {
+    const [a, b] = palettes[i % palettes.length];
+    const k = i % 4;
+    const shapes = [
+      `<circle cx="${w * .7}" cy="${h * .38}" r="${h * .2}" fill="rgba(255,255,255,.85)"/><path d="M0 ${h} L${w * .3} ${h * .5} L${w * .55} ${h * .8} L${w * .8} ${h * .45} L${w} ${h * .85} V${h} Z" fill="rgba(0,0,0,.22)"/>`,
+      `<path d="M0 ${h * .7} Q ${w * .25} ${h * .4} ${w * .5} ${h * .7} T ${w} ${h * .65} V${h} H0Z" fill="rgba(255,255,255,.35)"/><path d="M0 ${h * .85} Q ${w * .25} ${h * .6} ${w * .5} ${h * .85} T ${w} ${h * .8} V${h} H0Z" fill="rgba(0,0,0,.2)"/>`,
+      `<rect x="${w * .18}" y="${h * .2}" width="${w * .3}" height="${h * .6}" rx="10" fill="rgba(255,255,255,.8)"/><rect x="${w * .54}" y="${h * .34}" width="${w * .28}" height="${h * .46}" rx="10" fill="rgba(0,0,0,.25)"/>`,
+      `<g fill="rgba(255,255,255,.75)"><circle cx="${w * .25}" cy="${h * .3}" r="9"/><circle cx="${w * .45}" cy="${h * .55}" r="14"/><circle cx="${w * .7}" cy="${h * .3}" r="7"/><circle cx="${w * .8}" cy="${h * .65}" r="18"/></g><path d="M0 ${h * .9} H${w}" stroke="rgba(0,0,0,.2)" stroke-width="${h * .16}"/>`,
+    ];
+    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs><linearGradient id="g${i}-${w}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient></defs><rect width="${w}" height="${h}" fill="url(#g${i}-${w})"/>${shapes[k]}</svg>`;
+  }
+
+  const shorts = ["Ten second pasta", "Skate park fail", "Sunrise hike", "Desk tour", "Cat vs cucumber"];
+  document.getElementById("shorts-row").innerHTML = shorts.map((t, i) =>
+    `<div class="short-card">${art(i + 3, 148, 236)}<span>${t}</span></div>`).join("");
+
+  const videos = [
+    ["How to Make Perfect Pasta Every Time", "Nova Kitchen", "1.2M views", "12:04"],
+    ["You Won't BELIEVE This Reaction!!", "Reaction Lab", "3.1M views", "9:46"],
+    ["Restoring a 1970s Motorbike (Part 1)", "Gear Garage", "845K views", "28:41"],
+    "AD1",
+    ["Fake Spider Prank GONE WRONG", "Pranks Inc", "2.2M views", "7:18"],
+    ["The Quiet Mountain Trail Nobody Visits", "Trailhead", "512K views", "18:20"],
+    ["I Tried 30 Productivity Apps", "Hexa Studio", "2.4M views", "21:07"],
+    ["Synth Basics for Total Beginners", "Loop Lab", "190K views", "15:33"],
+    ["Reacting to My Old Videos", "Reaction Lab", "1.8M views", "14:55"],
+    "AD2",
+    ["Why Bridges Don't Fall Down", "Blueprint", "980K views", "11:12"],
+    ["Cozy Rainy Day Ambience", "Calm Corner", "4.0M views", "3:02:10"],
+    ["Hand-Painting a Whole Wall Mural", "Studio Okra", "366K views", "24:19"],
+    ["Rating Every Street Food", "Nova Kitchen", "2.7M views", "19:30"],
+    ["Budget Home Studio Tour", "Hexa Studio", "620K views", "16:48"],
+    ["Learn Chess Openings Fast", "Blueprint", "441K views", "13:21"],
+  ];
+  const feed = document.getElementById("feed");
+  videos.forEach((v, i) => {
+    if (v === "AD1" || v === "AD2") {
+      const ad1 = v === "AD1";
+      feed.insertAdjacentHTML("beforeend", `<article class="ad-card"><div class="art" style="background:${ad1 ? "linear-gradient(135deg,#00b09b,#96c93d)" : "linear-gradient(135deg,#ff512f,#dd2476)"}">${ad1 ? "SAVE 40%" : "FREE TRIAL"}</div><span class="tag">Sponsored</span><h3>${ad1 ? "Cloudly: Your Videos, Everywhere" : "Brightbox: Smart Gadgets Sale"}</h3><span class="go">Shop now</span></article>`);
+      return;
+    }
+    const [t, c, s, d] = v;
+    const [pa, pb] = palettes[(i * 5 + 2) % palettes.length];
+    feed.insertAdjacentHTML("beforeend", `<article class="video-card"><a class="thumb" href="#">${art(i, 320, 180)}<span class="dur">${d}</span></a><div class="meta"><span class="av" style="background:linear-gradient(135deg,${pa},${pb})"></span><div><h3>${t}</h3><div class="channel">${c}</div><div class="stats">${s} &bull; ${(i % 6) + 1} days ago</div></div></div></article>`);
+  });
+</script>
+</body>
+</html>
