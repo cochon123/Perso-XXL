@@ -113,7 +113,8 @@ describe("mcp over stdio", () => {
       });
     const send = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
 
-    const startBrowser = async (onCall) => {
+    /** `onCall` may return nothing to leave a call unanswered; every other message is recorded in `seen`. */
+    const startBrowser = async (onCall, seen = []) => {
       const input = new PassThrough();
       const output = new PassThrough();
       const host = new NativeHost({ input, output, token: readOrCreateToken(join(root, "config", "token")), ctx }).start();
@@ -121,7 +122,10 @@ describe("mcp over stdio", () => {
       const decoder = new FrameDecoder();
       output.on("data", (chunk) => {
         for (const message of decoder.push(chunk)) {
-          if (message.type === MSG.CALL) input.write(encodeFrame({ type: MSG.RESULT, id: message.id, result: onCall(message) }));
+          seen.push(message);
+          if (message.type !== MSG.CALL) continue;
+          const result = onCall(message);
+          if (result !== undefined) input.write(encodeFrame({ type: MSG.RESULT, id: message.id, result }));
         }
       });
       const hello = new Promise((resolve) => output.once("data", resolve));
@@ -164,6 +168,34 @@ describe("mcp over stdio", () => {
     const res = await request("tools/call", { name: "list_tabs", arguments: {} });
     expect(res.result).toEqual(result);
     expect(calls[0]).toMatchObject({ tool: "list_tabs", args: {} });
+  });
+
+  it("forwards notifications/cancelled to the browser as a cancelled call, and never answers it", async () => {
+    const { startBrowser, request, send, unsolicited } = await startMcp();
+    const seen = [];
+    await startBrowser(() => undefined, seen);
+    const pending = request("tools/call", { name: "save_javascript", arguments: { title: "t", description: "d", javascript: "1;" } });
+    let answered = false;
+    pending.then(() => (answered = true));
+    await until(() => seen.some((m) => m.type === MSG.CALL));
+    const call = seen.find((m) => m.type === MSG.CALL);
+    send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1, reason: "user" } });
+    await until(() => seen.some((m) => m.type === MSG.CANCEL_CALL));
+    expect(seen.find((m) => m.type === MSG.CANCEL_CALL)).toEqual({ type: MSG.CANCEL_CALL, id: call.id });
+    // Cancelled requests get no response, and the server keeps working.
+    const ping = await request("ping");
+    expect(ping.result).toEqual({});
+    expect(answered).toBe(false);
+    expect(unsolicited).toEqual([]);
+  });
+
+  it("ignores a cancellation for an unknown request", async () => {
+    const { startBrowser, request, send } = await startMcp();
+    const seen = [];
+    await startBrowser(() => ({ content: [{ type: "text", text: "ok" }] }), seen);
+    send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 99 } });
+    expect((await request("tools/call", { name: "list_tabs", arguments: {} })).result.content[0].text).toBe("ok");
+    expect(seen.some((m) => m.type === MSG.CANCEL_CALL)).toBe(false);
   });
 
   it("reports an unknown tool as an isError result", async () => {

@@ -31,6 +31,7 @@ export const MSG = Object.freeze({
   /** ext -> host: please send the agents list again. host -> ext: `{agents}`. */
   AGENTS: "agents",
   CALL: "call",
+  /** client -> host: the client gave up on call `id`. host -> ext: stop the call `id` (a pending approval is denied). */
   CANCEL_CALL: "cancel_call",
   RESULT: "result",
   AGENT_RUN: "agent_run",

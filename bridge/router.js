@@ -121,17 +121,28 @@ export class BrowserRouter {
     }
   }
 
-  /** Runs a tool in the browser and resolves with its MCP-shaped result. Throws on transport problems. */
-  async call(tool, args = {}) {
+  /**
+   * Runs a tool in the browser and resolves with its MCP-shaped result. Throws on transport problems.
+   * Aborting `signal` rejects the call and tells the host to cancel it in the browser.
+   */
+  async call(tool, args = {}, { signal } = {}) {
+    if (signal?.aborted) throw new Error("The call was cancelled.");
     const host = await this.#pickHost();
     if (!host) throw new Error(this.pinHost || this.pinInstallId ? PINNED_GONE_HELP : NO_BROWSER_HELP);
+    if (signal?.aborted) throw new Error("The call was cancelled.");
     const id = randomUUID();
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!this.pending.has(id)) return;
+        sendJson(host.socket, { type: MSG.CANCEL_CALL, id });
+        this.#settle(id, undefined, new Error("The call was cancelled."));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const timer = setTimeout(
         () => this.#settle(id, undefined, new Error(`The browser did not answer ${tool} within ${this.callTimeoutMs / 1000}s.`)),
         this.callTimeoutMs,
       );
-      this.pending.set(id, { resolve, reject, timer, host });
+      this.pending.set(id, { resolve, reject, timer, host, cleanup: () => signal?.removeEventListener("abort", onAbort) });
       if (!sendJson(host.socket, { type: MSG.CALL, id, tool, args })) {
         this.#settle(id, undefined, new Error("The browser extension connection is closed."));
       }
@@ -177,6 +188,7 @@ export class BrowserRouter {
     if (!call) return;
     this.pending.delete(id);
     clearTimeout(call.timer);
+    call.cleanup?.();
     if (error) call.reject(error);
     else call.resolve(result);
   }

@@ -189,6 +189,7 @@ export class NativeHost extends EventEmitter {
     onJsonLines(socket, (message) => {
       if (!client.authenticated) return this.#authenticate(client, message, timer);
       if (message.type === MSG.CALL && client.role === "mcp") this.#clientCall(client, message);
+      if (message.type === MSG.CANCEL_CALL && client.role === "mcp") this.#clientCancel(client, message);
       if (message.type === "shutdown" && client.role === "uninstall") {
         this.listener?.close();
         this.listener = null;
@@ -230,6 +231,16 @@ export class NativeHost extends EventEmitter {
       agents: this.detectAgents(),
       lastActive: this.lastActive,
     });
+  }
+
+  /** The client gave up on call `message.id`: stop waiting and, for calls that can hold a prompt, tell the browser. */
+  #clientCancel(client, message) {
+    for (const [hostId, call] of this.pending) {
+      if (call.client !== client || call.id !== message.id) continue;
+      clearTimeout(call.timer);
+      this.pending.delete(hostId);
+      if (call.tool === "save_javascript") this.#sendExt({ type: MSG.CANCEL_CALL, id: hostId });
+    }
   }
 
   #clientCall(client, message) {

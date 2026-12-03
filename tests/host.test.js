@@ -394,6 +394,35 @@ describe("browser router (the MCP server's side)", () => {
     expect(received.find((m) => m.type === MSG.CALL).lockTabId).toBe(9);
   });
 
+  it("tells the browser to cancel a save_javascript call when the caller aborts", async () => {
+    const user = newUser();
+    const { received } = await startHost(user, { onCall: () => undefined });
+    const router = newRouter(user);
+    const abort = new AbortController();
+    const pending = router.call("save_javascript", { title: "t" }, { signal: abort.signal });
+    const settled = expect(pending).rejects.toThrow(/cancelled/);
+    await until(() => received.some((m) => m.type === MSG.CALL));
+    abort.abort();
+    await settled;
+    await until(() => received.some((m) => m.type === MSG.CANCEL_CALL));
+    expect(received.find((m) => m.type === MSG.CANCEL_CALL).id).toBe(received.find((m) => m.type === MSG.CALL).id);
+  });
+
+  it("does not forward cancellation of other tools, and rejects an already aborted call", async () => {
+    const user = newUser();
+    const { received } = await startHost(user, { onCall: () => undefined });
+    const router = newRouter(user);
+    const abort = new AbortController();
+    const pending = router.call("screenshot", {}, { signal: abort.signal });
+    const settled = expect(pending).rejects.toThrow(/cancelled/);
+    await until(() => received.some((m) => m.type === MSG.CALL));
+    abort.abort();
+    await settled;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(received.some((m) => m.type === MSG.CANCEL_CALL)).toBe(false);
+    await expect(router.call("screenshot", {}, { signal: AbortSignal.abort() })).rejects.toThrow(/cancelled/);
+  });
+
   it("fails an in-flight call when the host goes away", async () => {
     const user = newUser();
     const { host } = await startHost(user, { onCall: () => undefined });
