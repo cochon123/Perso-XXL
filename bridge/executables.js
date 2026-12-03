@@ -49,6 +49,18 @@ export function resolveCommand(name, env = process.env, platform = process.platf
   return null;
 }
 
+/**
+ * Like resolveCommand, then falls back to what `setup` recorded in config.json (`recorded[name]` is
+ * `{ command, args }`): a browser starts the helper with a PATH that often lacks the user's CLIs.
+ */
+export function resolveAgent(name, recorded = {}, env = process.env, platform = process.platform) {
+  const found = resolveCommand(name, env, platform);
+  if (found) return found;
+  const entry = recorded?.[name];
+  if (typeof entry?.command !== "string" || !isFile(entry.command)) return null;
+  return { command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [] };
+}
+
 /** Runs the resolved CLI synchronously with extra arguments. */
 export function runCommand(resolved, args, options = {}) {
   return spawnSync(resolved.command, [...resolved.args, ...args], { encoding: "utf8", ...options });

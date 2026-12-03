@@ -7,7 +7,7 @@ const MAX_CLIMB = 3;
 const INTERACTIVE_TAGS = new Set(["a", "button", "input", "select", "textarea", "summary", "label"]);
 const INTERACTIVE_ROLES = new Set(["button", "link", "checkbox", "menuitem", "tab", "switch", "option", "radio"]);
 // Events the page could react to besides `click`; blocked so picking does not trigger site behaviour.
-const SWALLOWED_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "dblclick", "auxclick", "contextmenu"];
+const SWALLOWED_EVENTS = ["mousedown", "mouseup", "dblclick", "auxclick", "contextmenu"];
 
 const isInteractive = (el) =>
   INTERACTIVE_TAGS.has(el.localName) || INTERACTIVE_ROLES.has(el.getAttribute("role") || "");
@@ -39,6 +39,8 @@ export function createPicker({ document, window, overlay, onPick, onDone = () =>
   let hovered = null;
   let box = null;
   let label = null;
+  let shiftTarget = null;
+  let pickedOnPointerUp = false;
   const cleanups = [];
 
   function showHover(target) {
@@ -80,8 +82,29 @@ export function createPicker({ document, window, overlay, onPick, onDone = () =>
     showHover(target && !isOurs(target) ? target : null);
   }
 
+  function onPointerDown(event) {
+    swallow(event);
+    pickedOnPointerUp = false;
+    shiftTarget = event.button === 0 && event.shiftKey ? resolvePickTarget(event.target) : null;
+  }
+
+  function onPointerUp(event) {
+    swallow(event);
+    // Zen uses Shift+click on links for split view and may consume the click.
+    const el = resolvePickTarget(event.target);
+    if (event.button === 0 && el && el === shiftTarget && !isOurs(el)) {
+      pickedOnPointerUp = true;
+      onPick(el, { additive: true });
+    }
+    shiftTarget = null;
+  }
+
   function onClick(event) {
     swallow(event);
+    if (pickedOnPointerUp && event.detail > 0) {
+      pickedOnPointerUp = false;
+      return;
+    }
     const el = resolvePickTarget(event.target);
     if (!el || isOurs(el)) return;
     if (event.shiftKey) {
@@ -107,6 +130,8 @@ export function createPicker({ document, window, overlay, onPick, onDone = () =>
     showHover(null);
     listen("mousemove", only(onMove));
     listen("mouseout", only((event) => event.relatedTarget || showHover(null))); // the pointer left the page
+    listen("pointerdown", only(onPointerDown));
+    listen("pointerup", only(onPointerUp));
     listen("click", only(onClick));
     listen("keydown", only(onKeyDown));
     SWALLOWED_EVENTS.forEach((type) => listen(type, only(swallow)));
@@ -122,6 +147,8 @@ export function createPicker({ document, window, overlay, onPick, onDone = () =>
     if (!active) return;
     active = false;
     hovered = null;
+    shiftTarget = null;
+    pickedOnPointerUp = false;
     cleanups.splice(0).forEach((fn) => fn());
     overlay.remove(box);
     overlay.remove(label);

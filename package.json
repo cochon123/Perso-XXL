@@ -1,6 +1,6 @@
 {
   "name": "perso-xxl",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Change how any website looks by describing it. Browser extension + MCP tools for Claude Code, Codex and friends.",
   "type": "module",
   "license": "MIT",
@@ -29,9 +29,6 @@
     "url": "git+https://github.com/cochon123/Perso-XXL.git"
   },
   "homepage": "https://github.com/cochon123/Perso-XXL#readme",
-  "dependencies": {
-    "ws": "^8.23.1"
-  },
   "devDependencies": {
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",

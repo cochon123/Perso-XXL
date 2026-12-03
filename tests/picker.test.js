@@ -89,6 +89,17 @@ describe("createPicker", () => {
     expect(onPick.mock.calls[0][1]).toEqual({ additive: true });
   });
 
+  it("handles a trusted Shift pointer sequence once even if the browser consumes the click", () => {
+    picker.start();
+    const link = document.getElementById("link");
+    fire(link, "pointerdown", { shiftKey: true });
+    fire(link, "pointerup", { shiftKey: true });
+    expect(onPick).toHaveBeenCalledExactlyOnceWith(link, { additive: true });
+    fire(link, "click", { shiftKey: true, detail: 1 });
+    expect(onPick).toHaveBeenCalledTimes(1);
+    expect(picker.isActive()).toBe(true);
+  });
+
   it("escape cancels", () => {
     picker.start();
     document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));

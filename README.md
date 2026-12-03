@@ -20,13 +20,19 @@ Your changes are saved per site, come back every visit, and can be turned off in
 ## Install (2 minutes)
 
 **Chrome, Edge, Brave, Arc**
-1. Download `perso-xxl-chrome-*.zip` from the [latest release](https://github.com/cochon123/Perso-XXL/releases/latest) and unzip it.
+1. Download `perso-xxl-chrome-*.zip` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0) and unzip it.
 2. Open `chrome://extensions`, switch on **Developer mode** (top right), click **Load unpacked**, pick the unzipped folder.
 
 **Firefox**
-- Install `perso-xxl-firefox-*.xpi` from the [latest release](https://github.com/cochon123/Perso-XXL/releases/latest) when it's there (signed builds).
+- Install `perso-xxl-firefox-*.xpi` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0) when it's there (signed builds).
   Otherwise: `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → pick `manifest.json` from the unzipped Firefox zip (lasts until Firefox restarts).
 - Then open the Perso XXL settings and click **Allow Perso XXL on all websites** (Firefox asks for this separately).
+
+### Upgrade from v1.0
+
+Chrome-family browsers assign the new build a fixed extension ID. In the old extension's settings, use **Export all** to save your modifications. Load the new build, then use **Import…** in its settings before removing the old extension. Firefox and Zen keep the same extension ID.
+
+Run setup again to update your agent registrations, then start a new chat. If you close or restart the browser during an agent session, start a fresh chat to reconnect.
 
 ## Use it
 
@@ -34,39 +40,35 @@ Pick **one** of these. You can mix them.
 
 ### A. From your AI agent: Claude Code, Codex, Cursor, …
 
-If you already pay for Claude or ChatGPT, this costs nothing extra: your agent does the thinking,
-Perso XXL gives it hands in your browser.
+Perso XXL runs locally and uses your signed-in Claude Code or Codex session. Model usage counts toward your agent plan.
 
-Open the Perso XXL settings, go to **Use from your AI agent**, copy the command and paste it in a terminal. It looks like this:
+After installing the extension (above), just tell your agent:
 
-```sh
-npx -y github:cochon123/Perso-XXL setup --pair <code from the extension settings>
-```
+> Set up Perso XXL from github.com/cochon123/Perso-XXL
 
-That pairs your browser with this computer (once; the code is a private key, don't share it) and registers
-Perso XXL in Claude Code and Codex (whichever you have). Then just ask your agent:
+It runs one command (`npx -y github:cochon123/Perso-XXL setup`) that installs a small helper for your user account
+(no admin rights, nothing listens on the network), lets your browser start it, and registers Perso XXL in Claude Code and
+Codex (whichever you have). Then start a new chat and ask your agent:
 
 > make my YouTube home page less distracting
 
 It reads the page, previews a change, checks it with a screenshot, and saves it.
-Needs [Node.js](https://nodejs.org) 20+. Keep the browser open.
+Needs [Node.js](https://nodejs.org) 20+. Open your browser first (the extension connects when the browser runs).
 
 <details><summary>Manual setup / other agents</summary>
 
-Pair your browser once with `npx -y github:cochon123/Perso-XXL pair <code from the extension settings>`, then:
-
-```sh
-claude mcp add --scope user perso-xxl -- npx -y github:cochon123/Perso-XXL mcp
-codex mcp add perso-xxl -- npx -y github:cochon123/Perso-XXL mcp
-```
-
-Any other MCP client (Cursor, Windsurf, Claude Desktop, …):
+Run `npx -y github:cochon123/Perso-XXL setup` yourself in a terminal. Re-run it any time to update; `npx -y github:cochon123/Perso-XXL uninstall` removes everything.
+It registers the MCP server in Claude Code and Codex. For any other MCP client (Cursor, Windsurf, Claude Desktop, …), after `setup` add this
+(the path is printed by `setup`; it is `~/.local/share/perso-xxl/bridge/cli.js` on Linux, `%LOCALAPPDATA%\Perso XXL\bridge\cli.js` on Windows):
 
 ```json
-{ "mcpServers": { "perso-xxl": { "command": "npx", "args": ["-y", "github:cochon123/Perso-XXL", "mcp"] } } }
+{ "mcpServers": { "perso-xxl": { "command": "node", "args": ["<path to bridge/cli.js>", "mcp"] } } }
 ```
 
 `npx -y github:cochon123/Perso-XXL doctor` checks that everything can talk to each other.
+Snap and Flatpak browsers cannot start the helper. Use a regular browser install.
+If you launch Chromium with a custom `--user-data-dir` on Linux or macOS, set
+`PERSO_XXL_CHROME_USER_DATA_DIR` to that absolute directory when you run setup, doctor and uninstall.
 </details>
 
 ### B. From the chat panel in the browser
@@ -78,7 +80,7 @@ The panel's **◎** button lets you point at an element ("make *this* bigger").
 In the extension settings, choose what does the thinking:
 
 - **Your Claude Code or Codex**: uses your existing subscription through the official CLI.
-  Pair once (see above), then run `npx -y github:cochon123/Perso-XXL serve` and leave it running (or just have an agent session open that uses Perso XXL).
+  Needs the helper from the setup above; the browser starts it by itself.
 - **An API key**: OpenRouter, OpenAI, Google Gemini, or any OpenAI-compatible endpoint.
   The default model (GPT-6 Luna) costs a fraction of a cent per change.
 
@@ -94,10 +96,10 @@ The settings page lists everything, per site, with export/import.
   `javascript:` links are rejected.
 - **Your subscriptions stay yours.** Perso XXL never reads or copies Claude/ChatGPT login tokens;
   it only runs the official `claude` / `codex` programs, the same way you would in a terminal.
-- **Only this computer can drive your browser.** The local bridge listens on `127.0.0.1`, refuses
-  connections that don't come from a browser extension, and only talks to an extension that proves it holds the
-  pairing code you copied from the settings (and the extension checks the same of the bridge), so other
-  extensions or programs can't use it or pose as it. Agent runs started from the chat panel can only use the tab you are on,
+- **Only this computer can drive your browser.** The helper opens no network port: the browser starts it through
+  native messaging (only for this extension) and agents reach it through a private socket that needs a key stored
+  in a file only you can read. Websites cannot reach it at all. Be aware that any program running as you can use it,
+  the same way it could read your files. Agent runs started from the chat panel can only use the tab you are on,
   and the Claude Code / Codex they launch get only Perso XXL's tools.
 - **API keys stay in your browser** and are only sent to the provider you picked. No analytics.
 

@@ -272,12 +272,12 @@ describe("agent runner with images", () => {
       remove: async (key) => delete data[key],
     };
   };
-  const setup = async (settings, bridges, fetchFn) => {
+  const setup = async (settings, helper, fetchFn) => {
     const store = createStore({ area: memoryArea(), onChanged: { addListener() {}, removeListener() {} }, now: () => 1 });
     await store.saveSettings(settings);
     const history = createHistory({ area: memoryArea() });
     const events = [];
-    const runner = createAgentRunner({ store, history, dispatcher: { run: vi.fn() }, bridges, fetchFn });
+    const runner = createAgentRunner({ store, history, dispatcher: { run: vi.fn() }, helper, fetchFn });
     const send = (text, images) => runner.run({ tab: { id: 5, url: "https://site.test/" }, text, images, signal: new AbortController().signal, emit: (e) => events.push(e) });
     return { send, events, history };
   };
@@ -298,18 +298,19 @@ describe("agent runner with images", () => {
     expect(JSON.stringify(second)).not.toContain(PNG);
   });
 
-  it("passes images to the bridge for a local agent", async () => {
-    const bridges = {
-      findAgent: () => ({}),
-      status: () => [{}],
+  it("passes images to the helper for a local agent", async () => {
+    const helper = {
+      ensureConnected: async () => {},
+      connectedWithin: async () => true,
+      canRun: () => true,
       startAgentRun: vi.fn(({ onEvent }) => {
         queueMicrotask(() => onEvent({ kind: "done", text: "ok" }));
         return { cancel() {} };
       }),
     };
-    const { send } = await setup({ provider: "claude" }, bridges);
+    const { send } = await setup({ provider: "claude" }, helper);
     await send("look", [png]);
-    expect(bridges.startAgentRun).toHaveBeenCalledWith(expect.objectContaining({ agent: "claude", images: [png] }));
+    expect(helper.startAgentRun).toHaveBeenCalledWith(expect.objectContaining({ agent: "claude", images: [png] }));
   });
 
   const reply = (content) => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { role: "assistant", content } }] }) });

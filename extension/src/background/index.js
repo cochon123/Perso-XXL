@@ -3,22 +3,21 @@
 
 import { AGENT_PORT, RPC } from "../common/messages.js";
 import { sanitizeImages } from "../../../shared/images.js";
-import { formatPairCode } from "../../../shared/pairing.js";
-import { createPairingStore } from "../common/pairing.js";
 import { isConfigured } from "../common/providers.js";
 import { createStore } from "../common/storage.js";
 import { createAgentRunner } from "./agent-runner.js";
-import { createBridgeClient } from "./bridge-client.js";
 import { createDispatcher } from "./dispatcher.js";
 import { createHistory } from "./history.js";
+import { createNativeClient } from "./native-client.js";
 import { PANEL_PAGE, createPanelRelay } from "./panel-relay.js";
 import { listenForStoreWrites } from "./store-writes.js";
 import { createTabMessenger, isWebUrl } from "./tab-messaging.js";
 
-const RESCAN_ALARM = "pxxl-rescan";
-const RESCAN_PERIOD_MINUTES = 0.5;
-/** Never keep a panel waiting on a slow bridge scan. */
-const SCAN_WAIT_MS = 1500;
+/** Wakes the worker now and then so a helper installed (or fixed) after the browser started gets connected. */
+const RECONNECT_ALARM = "pxxl-reconnect";
+const RECONNECT_PERIOD_MINUTES = 0.5;
+/** Never keep the settings page waiting on a connection attempt. */
+const CONNECT_WAIT_MS = 1500;
 
 const manifest = chrome.runtime.getManifest();
 const store = createStore();
@@ -26,18 +25,19 @@ const dispatcher = createDispatcher({ browser: chrome, store });
 const messenger = createTabMessenger(chrome);
 const panelRelay = createPanelRelay({ tabs: chrome.tabs, panelUrl: chrome.runtime.getURL(PANEL_PAGE) });
 const history = createHistory();
-const pairing = createPairingStore();
-const bridges = createBridgeClient({
+const helper = createNativeClient({
   dispatcher,
-  pairing,
   extensionVersion: manifest.version,
   browserName: globalThis.browser?.runtime?.getBrowserInfo ? "firefox" : "chrome",
 });
-const runner = createAgentRunner({ store, history, dispatcher, bridges });
+const runner = createAgentRunner({ store, history, dispatcher, helper });
 
 listenForStoreWrites(store);
 
-const scanBriefly = () => Promise.race([bridges.scan(), new Promise((resolve) => setTimeout(resolve, SCAN_WAIT_MS))]);
+const reconnectBriefly = async () => {
+  await helper.ensureConnected();
+  await helper.connectedWithin(CONNECT_WAIT_MS);
+};
 
 async function togglePanel(tab) {
   try {
@@ -61,66 +61,38 @@ chrome.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === "install") chrome.runtime.openOptionsPage();
 });
 
-chrome.alarms.get(RESCAN_ALARM).then((alarm) => {
-  if (!alarm) chrome.alarms.create(RESCAN_ALARM, { periodInMinutes: RESCAN_PERIOD_MINUTES });
+chrome.alarms.get(RECONNECT_ALARM).then((alarm) => {
+  if (!alarm) chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: RECONNECT_PERIOD_MINUTES });
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === RESCAN_ALARM) bridges.scan();
+  if (alarm.name === RECONNECT_ALARM) helper.ensureConnected();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => history.clear(tabId));
 
-// A newly started agent's bridge is otherwise found only on the 30 s alarm; also look whenever
-// the user moves around the browser (throttled: a scan opens one socket per port).
-const ACTIVITY_SCAN_MIN_GAP_MS = 5000;
-let lastActivityScan = 0;
-function scanOnActivity() {
-  if (Date.now() - lastActivityScan < ACTIVITY_SCAN_MIN_GAP_MS) return;
-  lastActivityScan = Date.now();
-  bridges.scan();
-}
-chrome.tabs.onActivated.addListener(scanOnActivity);
-chrome.tabs.onUpdated.addListener((_tabId, change) => {
-  if (change.status === "complete") scanOnActivity();
-});
-chrome.windows.onFocusChanged.addListener(scanOnActivity);
-
-const bridgeStatus = () => ({ bridges: bridges.status(), unpaired: bridges.isUnpaired() });
-const pairingInfo = ({ secret, keyId }) => ({ code: formatPairCode(secret), keyId });
+const helperStatus = () => ({ helper: helper.status() });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (panelRelay.handleState(message, sender)) return false;
   if (panelRelay.handle(message, sender, sendResponse)) return true;
   switch (message?.type) {
     case RPC.PANEL_OPENED:
-      bridges.scan();
+      helper.ensureConnected();
       store.getSettings().then((settings) =>
         sendResponse({
           configured: isConfigured(settings) && Boolean(settings.provider),
           provider: settings.provider,
           tab: panelRelay.tabOf(sender),
-          ...bridgeStatus(),
+          ...helperStatus(),
         }),
       );
       return true;
-    case RPC.BRIDGE_RESCAN:
-      scanBriefly().then(() => sendResponse(bridgeStatus()));
+    case RPC.HELPER_RECONNECT:
+      reconnectBriefly().then(() => sendResponse(helperStatus()));
       return true;
-    case RPC.BRIDGE_STATUS:
-      sendResponse(bridgeStatus());
+    case RPC.HELPER_STATUS:
+      sendResponse(helperStatus());
       return false;
-    // The secret is for the settings page only, never for content scripts (whose sender.url is a website).
-    case RPC.PAIRING_GET:
-      if (!sender.url?.startsWith(chrome.runtime.getURL(""))) return false;
-      pairing.get().then((current) => sendResponse(pairingInfo(current)));
-      return true;
-    case RPC.PAIRING_RESET:
-      if (!sender.url?.startsWith(chrome.runtime.getURL(""))) return false;
-      pairing.rotate().then(async (current) => {
-        await bridges.reconnectAll();
-        sendResponse(pairingInfo(current));
-      });
-      return true;
     case RPC.CLEAR_CHAT:
       if (sender.tab) history.clear(sender.tab.id);
       return false;
@@ -158,4 +130,4 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-bridges.scan();
+helper.connect();

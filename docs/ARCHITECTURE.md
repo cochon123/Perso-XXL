@@ -11,29 +11,29 @@ There are two ways to drive it, and both use the **same tool surface**:
    No API key needed — it runs on whatever plan the agent already uses.
 2. **From the in-page chat panel** inside the browser. The brain is either
    - your own API key (OpenRouter, OpenAI, Gemini, or any OpenAI-compatible endpoint), or
-   - your local Claude Code / Codex CLI, launched by the local bridge
-     (`npx github:cochon123/Perso-XXL serve`). We only ever run the official
-     CLI binaries; we never read or reuse their login tokens.
+   - your local Claude Code / Codex CLI, launched by the local helper that the browser starts
+     itself (installed once by `npx -y github:cochon123/Perso-XXL setup`, normally run by your AI agent).
+     We only ever run the official CLI binaries; we never read or reuse their login tokens.
 
 ```
- Claude Code / Codex / …                         Browser
- ┌──────────────────────┐   stdio MCP   ┌──────────────┐  WebSocket  ┌─────────────────────────────┐
- │ agent                │ ────────────▶ │ bridge       │ ◀─────────▶ │ extension background        │
- └──────────────────────┘               │ (node, local)│ 127.0.0.1   │  ├ tool dispatcher          │
-                                        └──────────────┘ :47820-829  │  ├ storage (modifications)  │
-                                                                     │  ├ BYOK agent loop          │
-                                                                     │  ├ screenshots              │
-                                                                     │  └ panel relay              │
-                                                                     └───┬──────────────────▲──────┘
-                                                      tabs.sendMessage   │                  │ runtime messages,
-                                                                         ▼                  │ agent port
-   ┌─ web page (per tab) ───────────────────────────────────────────┐     │                  │
-   │ content script                                                 │     │                  │
-   │  ├ engine (apply/revert), snapshot (read/find), picker         │     │                  │
-   │  └ panel frame: <pxxl-ui> closed shadow root ──┐               │     │                  │
-   │       drag, open/close, position               ▼ iframe        │     │                  │
-   │                        ┌─────────────────────────────────────┐ │     │                  │
-   │  page scripts: no      │ panel page (chrome-extension://…)   ├─┼─────┴──────────────────┘
+ Claude Code / Codex / …     helper (node, no network)                      Browser
+ ┌───────────────┐ MCP    ┌──────────┐ socket  ┌──────────┐ native msg  ┌─────────────────────────────┐
+ │ agent         │ ─────▶ │ mcp      │ ──────▶ │ host     │ ◀─────────▶ │ extension background        │
+ └───────────────┘ stdio  └──────────┘   auth  └──────────┘ stdio       │  ├ tool dispatcher          │
+                                                                          │  ├ storage (modifications)  │
+                                                                          │  ├ BYOK agent loop          │
+                                                                          │  ├ screenshots              │
+                                                                          │  └ panel relay              │
+                                                                          └───┬──────────────────▲──────┘
+                                                      tabs.sendMessage        │                  │ runtime messages,
+                                                                              ▼                  │ agent port
+   ┌─ web page (per tab) ───────────────────────────────────────────┐        │                  │
+   │ content script                                                 │        │                  │
+   │  ├ engine (apply/revert), snapshot (read/find), picker         │        │                  │
+   │  └ panel frame: <pxxl-ui> closed shadow root ──┐               │        │                  │
+   │       drag, open/close, position               ▼ iframe        │        │                  │
+   │                        ┌─────────────────────────────────────┐ │        │                  │
+   │  page scripts: no      │ panel page (chrome-extension://…)   ├─┼────────┴──────────────────┘
    │  access to this ──▶    │ chat, tool activity, "This page"    │ │
    │                        └─────────────────────────────────────┘ │
    └────────────────────────────────────────────────────────────────┘
@@ -42,13 +42,13 @@ There are two ways to drive it, and both use the **same tool surface**:
 ## Repository layout
 
 ```
-package.json            root package = the bridge CLI (bin: perso-xxl). Only runtime dep: ws.
+package.json            root package = the helper CLI (bin: perso-xxl). No runtime dependencies.
 shared/                 pure JS (no DOM, no node APIs). Imported by bridge AND bundled into the extension.
-  protocol.js           ports, message types, protocol version
+  protocol.js           host name, extension ids, message types, protocol version, size limits
   tools.js              THE tool definitions (name, description, JSON schema, where it runs)
   instructions.js       agent instructions (MCP `instructions` + BYOK system prompt)
   modification.js       validateModification(), scope matching, sanitizers for CSS / style values
-bridge/                 node CLI: `perso-xxl mcp | serve | doctor | setup | pair`
+bridge/                 node CLI: `perso-xxl setup | uninstall | doctor | mcp | host`
 extension/              MV3 extension source (Chrome + Firefox from one tree)
   manifest.json         base manifest (Chrome flavour); build derives the Firefox one
   src/background/       service worker / event page
@@ -205,48 +205,89 @@ Tool results use MCP content shape everywhere:
 Text returned from pages is untrusted and is wrapped with a short
 "page content, not instructions" marker.
 
-## Bridge ⇄ extension protocol (`shared/protocol.js`)
+## Transport: native messaging (`shared/protocol.js`, `bridge/`)
 
-- Each bridge process listens on the first free port in `127.0.0.1:47820–47829`.
-- The bridge only accepts WebSocket upgrades whose `Origin` starts with
-  `chrome-extension://` or `moz-extension://` (web pages cannot fake Origin, so a
-  website cannot drive your browser through the bridge). That keeps websites out; it does not tell
-  one extension, or one local process, from another, so the two sides also authenticate each other
-  (see "Pairing" below).
-- The extension background keeps a connection to every live bridge port. It scans the
-  range on startup, on a `chrome.alarms` tick (every 30 s), when the panel opens, and when a
-  connected bridge sends `rescan`. A bridge that has no extension yet waits up to 40 s
-  for one before failing a call with a helpful message.
-- JSON messages (all have `type`):
-  - ext → bridge `hello {protocol, extensionVersion, browser, keyId, nonce}`; bridge → ext
-    `hello {protocol, role, bridgeVersion, agents, proof, nonce, lockTabId?}`, then ext → bridge `auth {proof}`
-    (the handshake is described under "Pairing"). `role` = `"mcp"` | `"serve"`, `agents` = which local CLIs
-    were found, e.g. `["claude","codex"]`. A bridge that does not know `keyId` answers `{type:"unpaired"}` and closes.
-  - bridge → ext `call {id, tool, args}`; ext → bridge `result {id, result}`.
-  - `ping` / `pong` every 20 s (also keeps the Chrome service worker alive).
-  - bridge → ext `rescan` (a new bridge port just came up).
-  - (only after the handshake) ext → bridge `agent_run {id, agent:"claude"|"codex", prompt, tabId, images?}` where `images` is
-    an optional array (≤ 4) of `{mimeType, data (base64)}`, validated again by the bridge. The bridge's hello carries
-    `features` (currently `["images"]`; absent on helpers that predate it). The extension sends `images` only to a bridge
-    that lists `"images"`, and otherwise tells the user to update the helper rather than let it drop them silently.
-    (The transport is being replaced by native messaging on another branch, which carries the flag forward.) bridge → ext
-    `agent_event {id, event}` where `event` is `{kind:"text", text}` | `{kind:"tool", name}` |
-    `{kind:"done", text}` | `{kind:"error", message}`; ext → bridge `agent_cancel {id}`.
+Perso XXL has no network listener. The browser starts a small helper process itself, using the browser's
+**native messaging** feature, and agents reach that helper through a private local socket.
 
-For images, Claude Code gets `--input-format stream-json` and one user message on stdin with `image` content blocks
-(`-p` has no flag to attach a file); Codex gets each image written into the run's temp dir (removed afterwards) and
-`--image <file>` per image. Runs without images are unchanged.
+### Processes
 
-`agent_run` makes the bridge spawn the official CLI non-interactively in an empty temp dir, with
-Perso XXL as its only MCP server (a child `perso-xxl mcp --pin-key <keyId> --lock-tab <tabId>` process), and the
-tab id in the prompt. The child binds the next port; the parent sends `rescan` so the extension connects right away.
-The child only serves the browser the run came from (`--pin-key`), announces `lockTabId` in its hello, and the
-extension then passes `{ lock: { tabId } }` to the dispatcher for every call on that connection, which confines
-page tools, `list_tabs`, screenshots and modification writes to that tab and its site. A locked bridge is never
-offered `agent_run`.
+1. **Native host** (`perso-xxl host`, `bridge/host.js`). Started by the browser when the extension calls
+   `runtime.connectNative("io.github.cochon123.perso_xxl")`; one per browser connection; it exits when stdin closes
+   (browser closed, extension reloaded, service worker restarted).
+   - Talks to the extension on stdio with native messaging framing: a 4-byte little-endian length, then UTF-8 JSON
+     (`bridge/framing.js`). Host to extension messages are capped at 1 MB by the browsers; the host never sends more:
+     an oversized tool request receives an error. Long agent text and terminal errors are truncated.
+     Extension to host messages (screenshots) may be large (the host accepts up to 64 MB).
+   - Checks the expected caller argument to catch accidental invocation. Chrome passes
+     `chrome-extension://<id>/` (plus `--parent-window=…` on Windows), and Firefox passes the manifest path and
+     extension ID. The manifest is the browser's extension allowlist.
+   - Listens on a per-user IPC endpoint so agent-side processes can reach this browser (below), relays their tool
+     calls to the extension and the results back, and handles `agent_run` / `agent_cancel` from the extension by
+     spawning the user's `claude` / `codex` (`bridge/local-agents.js`).
+2. **MCP server** (`perso-xxl mcp`, `bridge/mcp.js` + `bridge/router.js`). Started by Claude Code, Codex, Cursor, …
+   over stdio. It is an IPC client: it lists the live hosts, authenticates through challenge-response and sends tool calls to one of
+   them. If no browser is reachable it waits up to 40 s (`EXTENSION_WAIT_MS`), polling the run directory, and then
+   answers with an error that says to open the browser with the extension installed and to re-run `setup`.
+3. **Extension** (`extension/src/background/native-client.js`). Connects on startup, and reconnects with backoff
+   (1, 2, 5, 10, 20, 30 s) and from a 30 s alarm. Status: `connected`, `not-installed` (Chrome: "Specified native
+   messaging host not found."; Firefox: "No such native application"), `forbidden`, `error`. It creates a random
+   `installId` once (`storage.local`) and sends `hello {protocol, installId, browser, extensionVersion}`; the host
+   answers `hello {protocol, hostVersion, agents, features}`. The extension disconnects and retries on a
+   handshake error or after 3.5 seconds without an answer.
+   An open native port keeps the Chrome MV3 service worker alive. Firefox: verified with a 45 s idle test (longer than
+   the event page's 30 s idle timeout) that the host process, and so the port, stays up and calls still work.
 
-The spawned CLI is limited to Perso XXL's tools and gets a minimal environment (PATH, HOME, locale, proxy and
-certificate variables, and the CLI's own auth/config variables):
+```
+ Claude Code / Codex / …        browser
+ ┌───────────────┐ stdio MCP ┌────────────┐  Unix socket / named pipe   ┌─────────────┐ native messaging  ┌────────────────┐
+ │ agent         │ ────────▶ │ perso-xxl  │ ──────────────────────────▶ │ perso-xxl   │ ◀───────────────▶ │ extension      │
+ └───────────────┘           │ mcp        │    auth + JSON lines          │ host        │  stdio, framed    │ background     │
+                             └────────────┘                              └─────────────┘                   └────────────────┘
+```
+
+### Messages
+
+Extension ⇄ host (native messaging, all JSON with `type`): `hello`, `agents` (refresh the CLI list), `call {id, tool,
+args, lockTabId?}` → `result {id, result}`, `agent_run {id, agent, prompt, tabId, images?}` → `agent_event {id, event}` (`event`
+= `{kind:"text", text}` | `{kind:"tool", name}` | `{kind:"done", text}` | `{kind:"error", message}`), `agent_cancel {id}`,
+`error {message}` (for example a protocol mismatch). `PROTOCOL_VERSION` is 2.
+
+The extension sends images only when the host advertises the `images` feature. The host validates the images,
+then gives Claude Code stream-JSON image blocks or Codex temporary files via `--image`.
+
+Host ⇄ MCP server (IPC, newline-delimited JSON): each side contributes a nonce and proves it knows the per-user
+token with HMAC-SHA256. Then the host sends `welcome {installId, instanceId, browser, extensionVersion, agents,
+lastActive, pid}` and handles `call {id, tool, args}` → `result {id, result}`. The authenticated uninstall command
+can shut the host down and disconnect active clients.
+
+### Local IPC endpoint and token
+
+- **Unix.** A socket per host process, `<installId>-<pid>.sock`, in a 0700 directory: `$XDG_RUNTIME_DIR/perso-xxl/`
+  (fallback `~/.cache/perso-xxl/run/`; macOS `~/Library/Caches/Perso XXL/run/`). The directory is created 0700 and
+  checked to belong to the user. A socket whose host died (connect fails) is unlinked by the first client that
+  notices.
+- **Windows.** A named pipe `\\.\pipe\perso-xxl-<per-user hash>-<installId>-<pid>`, announced by a small JSON file in
+  `%LOCALAPPDATA%\Perso XXL\run\`.
+- **Token.** A 256-bit random key is created atomically on first use and validated whenever it is opened.
+  On Unix it lives in a 0600 file at `~/.config/perso-xxl/token`. On Windows it lives in the user's
+  `%LOCALAPPDATA%\Perso XXL\token`. The Windows pipe uses Node's default ACL, which can expose read access
+  to other users. The host requires both authentication proofs before accepting calls. It limits concurrent
+  clients to 64 and gives each 5 seconds to authenticate.
+- **Choosing a browser.** A session pins the first host it uses for its lifetime. If the host closes, start a new
+  session to reconnect. `--browser <installId>` selects a profile when its ID is unambiguous. Panel runs also pass
+  the exact host instance so two copies of a profile cannot redirect a call.
+- **Tab lock.** `--lock-tab <id>` is announced in `auth`; the host adds `lockTabId` to each `call` and the extension passes
+  `{ lock: { tabId } }` to the dispatcher, which confines page tools, `list_tabs`, screenshots and modification writes to
+  that tab and its site.
+
+### Panel agent runs
+
+`agent_run` makes the host spawn the official CLI non-interactively in an empty temp dir, with Perso XXL as its only MCP
+server (`node <installed cli.js> mcp --browser <installId> --instance <instanceId> --lock-tab <tabId>`) and the tab id in the prompt. A locked
+server never launches agents. The CLIs are found on PATH first, then at the absolute paths `setup` recorded in
+`config.json` (browsers start hosts with a minimal PATH). The spawned CLI is limited to Perso XXL's tools and gets a
+minimal environment (PATH, HOME, locale, proxy and certificate variables, and the CLI's own auth/config variables):
 - Claude Code: `--tools ""` (no built-in tools), `--settings '{"disableAllHooks":true}'` (the user's hooks would
   otherwise run commands), `--strict-mcp-config`, `--disable-slash-commands`, only `mcp__perso-xxl__*` allowed.
 - Codex: `--ignore-user-config`, `--sandbox read-only`, and the shell, unified exec, apps/connectors, plugins, multi-agent,
@@ -257,33 +298,54 @@ certificate variables, and the CLI's own auth/config variables):
 On Windows an npm-installed CLI is a `.cmd` shim that `spawn` cannot start; `bridge/executables.js` prefers a native
 `.exe` and otherwise runs the shim's JavaScript entry with node.
 
-### Pairing
+### Security model
 
-Any extension can open a WebSocket to the bridge and any local process can listen on the port range, so each side
-proves it holds a shared secret before the other trusts it.
+- **No network listener.** Nothing listens on TCP, so websites can no longer even probe a localhost port (the old design
+  accepted WebSocket connections on 127.0.0.1:47820-47829 and relied on `Origin` plus a pairing secret).
+- **Who can start the host.** Only the browser, and only for our extension: the manifests list the extension (`allowed_origins`
+  with the fixed Chrome id, `allowed_extensions` with the Firefox id) and the host checks its caller argument. The browser enforces the manifest allowlist. Local programs can invoke the
+  helper with the same argument, so the IPC boundary is the OS user account.
+- **Who can use the browser through it.** Any program running as the same OS user can read the token file and the socket
+  and therefore drive the browser through the helper (read pages, save modifications, take screenshots). That is the same
+  boundary as before: the old pairing secret lived in a 0600 file any same-user program could read. Programs of other users
+  are kept out by the 0700 directory / the 0600 token. Pairing was removed because it bought nothing beyond file permissions.
+- **What the extension never does:** run code from agents (modifications are validated CSS/rules, see above); the host only
+  runs the two official CLIs, never an arbitrary command from the extension.
 
-- **Secret.** The extension creates 32 random bytes on first need and keeps them in `chrome.storage.local.pairing`
-  as `{ secret (hex), keyId }`; `keyId` = first 12 hex chars of SHA-256 over the raw secret bytes. The settings page
-  ("Use from your AI agent") shows `npx -y github:cochon123/Perso-XXL setup --pair pxxl_<secret hex>` and a "Reset pairing"
-  button that rotates the secret and drops every connection. Only extension pages can read it (via `pairing-get` messages).
-- **Bridge side.** `perso-xxl pair <code>` / `setup --pair <code>` store the secret in `pairing.json` under
-  `$XDG_CONFIG_HOME/perso-xxl` (default `~/.config/perso-xxl`) or `%APPDATA%\perso-xxl`, mode 0600, one entry per
-  browser/profile keyed by `keyId` (`{ secret, label, createdAt }`). The file is re-read on every hello, so pairing
-  takes effect without restarting running bridges. `PERSO_XXL_PAIRING_FILE` overrides the path (used for child bridges).
-- **Handshake** (nonces are 16 random bytes, hex; HMAC is HMAC-SHA256 keyed with the raw secret bytes, output hex):
-  1. ext → bridge `hello {protocol, extensionVersion, browser, keyId, nonce: extNonce}`
-  2. bridge: unknown `keyId` → `{type:"unpaired"}` and close. Otherwise bridge → ext
-     `hello {..., proof: HMAC(secret, "bridge:" + extNonce), nonce: bridgeNonce}`
-  3. ext verifies `proof` (constant-time); a bad proof closes the connection. The extension answers no `call`
-     and believes nothing from a bridge that has not proven itself.
-  4. ext → bridge `auth {proof: HMAC(secret, "ext:" + bridgeNonce)}`
-  5. bridge verifies (constant-time). Only now does it send `call`s or accept `agent_run`/`agent_cancel`/`result`.
-     A connection that has not authenticated within `AUTH_TIMEOUT_MS` (5 s) is closed.
-- **Status in the extension:** connected (a bridge proved itself), "found a helper that isn't paired" (it received `unpaired`
-  and nothing is connected; shown for 60 s), or none running.
-- **One browser per session.** A bridge process serves one MCP session. It pins the browser (by `keyId`) of the first call and
-  keeps using it; if that browser disconnects it waits up to `EXTENSION_WAIT_MS` for the same `keyId` to return and only then
-  falls back to another browser. A hub started with `--pin-key` never falls back.
+### Install layout (`bridge/install.js`, `bridge/native-manifest.js`, `bridge/paths.js`)
+
+`npx -y github:cochon123/Perso-XXL setup` (non-interactive, idempotent, no admin rights; re-run to update):
+
+| what | Linux | macOS | Windows |
+|---|---|---|---|
+| helper snapshots (`bridge/`, `shared/`, `package.json`; stable entry point switched atomically) | `${XDG_DATA_HOME:-~/.local/share}/perso-xxl/` | `~/Library/Application Support/Perso XXL/` | `%LOCALAPPDATA%\Perso XXL\` |
+| launcher (absolute node + cli.js paths) | `bin/perso-xxl-host` (`#!/bin/sh`, 0755) | same | `bin\perso-xxl-host.bat` |
+| token, `config.json` (recorded `claude`/`codex` paths) | `~/.config/perso-xxl/` | same | `%LOCALAPPDATA%\Perso XXL\` |
+| run directory | `$XDG_RUNTIME_DIR/perso-xxl/` | `~/Library/Caches/Perso XXL/run/` | `%LOCALAPPDATA%\Perso XXL\run\` |
+| host manifest, Chrome family | `~/.config/{google-chrome,google-chrome-beta,chromium,BraveSoftware/Brave-Browser,microsoft-edge,vivaldi}/NativeMessagingHosts/` | `~/Library/Application Support/<Browser>/NativeMessagingHosts/` | files in `native-host\`, `HKCU\Software\{Google\Chrome,Chromium,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\<name>` |
+| host manifest, Firefox family | `~/.mozilla/native-messaging-hosts/` (also read by Zen) | `~/Library/Application Support/Mozilla/NativeMessagingHosts/` | `HKCU\Software\Mozilla\NativeMessagingHosts\<name>` |
+
+Verified on Linux with Firefox 161 and Zen 1.25b (Gecko 161), each with a temp HOME and `strace`: both open
+`~/.mozilla/native-messaging-hosts/<name>.json` and fail to connect when the manifest is only in `~/.config/mozilla/native-messaging-hosts/`
+or `~/.config/zen/native-messaging-hosts/`. Zen has no directory of its own.
+
+On Linux and macOS, setup writes manifests for detected browsers, with Chrome and Firefox fallbacks. Linux honors
+`CHROME_CONFIG_HOME` and `XDG_CONFIG_HOME`. Set `PERSO_XXL_CHROME_USER_DATA_DIR` to register an explicit Chromium
+user-data directory on Linux or macOS. On Windows setup registers all supported browser families so the helper
+works when a browser first opens. Snap and Flatpak browsers cannot launch native hosts.
+
+Setup registers the global MCP entry for Claude Code and Codex. When replacing an old Claude registration, setup
+uses the user scope and restores the previous entry if registration fails. Existing snapshots remain available to
+running helpers during updates. If built extensions are present in `dist/`, setup puts them in
+`<install dir>/extension/`. Uninstall removes the registrations and manifests, stops active hosts, and removes
+the files it installed. Doctor verifies the installation and checks for a connected browser.
+
+**Chrome extension id.** `extension/manifest.json` carries a public `key`, which fixes the id to
+`ehdapacolgofnacdlpiiempklfpjmoop` (listed in `CHROME_EXTENSION_IDS`; `tests/install.test.js` checks that the key produces
+it). Only the public key is committed. To get an id from a key: base64-decode the `key`, SHA-256 it, take the first 32 hex
+characters and map `0-9a-f` to `a-p`. To create a new keypair: `openssl genrsa 2048 | openssl rsa -pubout -outform DER |
+base64 -w0` for the `key`, and keep the private key out of the repo (the Chrome Web Store signs with its own key; an
+unpacked/zip build with this `key` gets this id).
 
 ## Storage
 

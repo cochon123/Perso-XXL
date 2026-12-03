@@ -69,22 +69,40 @@ export function createDispatcher({ browser, store, delay = (ms) => new Promise((
 
     async screenshot({ tabId, activate }) {
       const tab = await resolveTab(tabId);
-      if (!tab.active) {
-        if (!activate) {
-          throw new TabError(
-            "That tab is in the background, so there is nothing visible to capture. " +
-              "Call screenshot again with activate: true, or ask the user to switch to it.",
-          );
-        }
-        await tabs.update(tab.id, { active: true });
-        await windows.update(tab.windowId, { focused: true });
-        await delay(ACTIVATE_DELAY_MS);
+      if (!tab.active && !activate) {
+        throw new TabError(
+          "That tab is in the background, so there is nothing visible to capture. " +
+            "Call screenshot again with activate: true, or ask the user to switch to it.",
+        );
       }
+      let switched = false;
+      const onActivated = ({ windowId, tabId: activatedId }) => {
+        if (windowId === tab.windowId && activatedId !== tab.id) switched = true;
+      };
+      tabs.onActivated?.addListener(onActivated);
       let dataUrl;
       try {
-        dataUrl = await tabs.captureVisibleTab(tab.windowId, { format: "png" });
+        if (!tab.active) {
+          await tabs.update(tab.id, { active: true });
+          await windows.update(tab.windowId, { focused: true });
+          await delay(ACTIVATE_DELAY_MS);
+        }
+        if (typeof tabs.captureTab === "function") {
+          dataUrl = await tabs.captureTab(tab.id, { format: "png" });
+        } else {
+          const isVisible = async () => {
+            const current = await tabs.get(tab.id);
+            return current.active && current.windowId === tab.windowId && !switched;
+          };
+          if (!(await isVisible())) throw new TabError("The active tab changed before capture. Try again.");
+          dataUrl = await tabs.captureVisibleTab(tab.windowId, { format: "png" });
+          if (!(await isVisible())) throw new TabError("The active tab changed during capture. Try again.");
+        }
       } catch (error) {
+        if (error instanceof TabError) throw error;
         throw new TabError(`Could not capture the tab (${error?.message ?? error}). Is its window minimized?`);
+      } finally {
+        tabs.onActivated?.removeListener(onActivated);
       }
       return { content: [{ type: "image", data: dataUrl.replace(/^data:image\/png;base64,/, ""), mimeType: "image/png" }] };
     },

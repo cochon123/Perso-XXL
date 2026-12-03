@@ -1,12 +1,8 @@
 // Settings page: choose the AI, connect agents, manage saved modifications.
 
 import {
-  CLAUDE_MCP_COMMAND,
-  CODEX_MCP_COMMAND,
-  MCP_JSON,
-  PAIR_COMMAND_PREFIX,
-  PAIRING_SETUP_PREFIX,
-  SERVE_COMMAND,
+  AGENT_PROMPT,
+  SETUP_COMMAND,
 } from "../common/commands.js";
 import { RPC } from "../common/messages.js";
 import { requestDataConsent } from "../common/data-consent.js";
@@ -16,7 +12,7 @@ import { createStoreClient } from "../common/storage.js";
 const store = createStoreClient();
 const $ = (selector) => document.querySelector(selector);
 const ALL_SITES = { origins: ["<all_urls>"] };
-const BRIDGE_POLL_MS = 3000;
+const HELPER_POLL_MS = 3000;
 const SAVE_DEBOUNCE_MS = 400;
 
 function el(tag, props = {}, ...children) {
@@ -47,10 +43,9 @@ async function initPermission() {
 // ---- copy buttons and static commands ---------------------------------------------------------
 
 function initCommands() {
-  $("#serve-command").textContent = SERVE_COMMAND;
-  $("#claude-command").textContent = CLAUDE_MCP_COMMAND;
-  $("#codex-command").textContent = CODEX_MCP_COMMAND;
-  $("#mcp-json").textContent = MCP_JSON;
+  $("#setup-prompt").textContent = AGENT_PROMPT;
+  $("#setup-prompt-local").textContent = AGENT_PROMPT;
+  $("#setup-command").textContent = SETUP_COMMAND;
   for (const button of document.querySelectorAll("[data-copy]")) {
     button.addEventListener("click", async () => {
       try {
@@ -64,32 +59,31 @@ function initCommands() {
   }
 }
 
-// ---- bridge status ----------------------------------------------------------------------------
+// ---- helper status ----------------------------------------------------------------------------
 
-let bridges = [];
-let unpaired = false;
+let helper = { state: "idle", detail: "", agents: [] };
 
-async function refreshBridges(rescan = false) {
+async function refreshHelper(reconnect = false) {
   try {
-    const status = await chrome.runtime.sendMessage({ type: rescan ? RPC.BRIDGE_RESCAN : RPC.BRIDGE_STATUS });
-    bridges = status?.bridges ?? [];
-    unpaired = Boolean(status?.unpaired);
+    const status = await chrome.runtime.sendMessage({ type: reconnect ? RPC.HELPER_RECONNECT : RPC.HELPER_STATUS });
+    helper = status?.helper ?? { state: "idle", detail: "", agents: [] };
   } catch {
-    bridges = [];
-    unpaired = false;
+    helper = { state: "error", detail: "", agents: [] };
   }
-  renderBridges();
+  renderHelper();
 }
 
-function renderBridges() {
+const connected = () => helper.state === "connected";
+
+function renderHelper() {
   const pill = $("#bridge-pill");
-  const agents = [...new Set(bridges.flatMap((b) => b.agents))];
-  pill.classList.toggle("on", bridges.length > 0);
-  pill.textContent = bridges.length
-    ? `Connected${agents.length ? ` · found ${agents.join(", ")}` : ""}`
-    : unpaired
-      ? "Found a Perso XXL helper, but it isn't paired with this browser. Copy the command below and run it."
-      : "Not connected — no helper is running yet";
+  pill.classList.toggle("on", connected());
+  pill.textContent = {
+    connected: `Helper connected${helper.agents.length ? ` · found ${helper.agents.join(", ")}` : ""}`,
+    "not-installed": "Helper not installed yet. Tell your AI agent the sentence below.",
+    forbidden: "The helper is installed for a different Perso XXL build. Run the setup again.",
+    connecting: "Connecting to the helper…",
+  }[helper.state] ?? `Helper not running${helper.detail ? `: ${helper.detail}` : ""}. Tell your AI agent the sentence below.`;
   renderLocalStatus();
 }
 
@@ -97,44 +91,15 @@ function renderLocalStatus() {
   const provider = $('input[name="mode"]:checked')?.value;
   if (!isLocalProvider(provider)) return;
   const { agent, label } = LOCAL_PROVIDERS[provider];
-  const found = bridges.some((b) => b.agents.includes(agent));
+  const short = label.replace(" on this computer", "");
+  const found = connected() && helper.agents.includes(agent);
   const status = $("#local-status");
   status.className = found ? "ok" : "bad";
   status.textContent = found
-    ? `${label.replace(" on this computer", "")} was found. You are all set.`
-    : bridges.length
-      ? `The helper is running but ${label.replace(" on this computer", "")} was not found on this computer.`
-      : unpaired
-        ? 'A helper is running but it isn\'t paired with this browser yet. Under "Use from your AI agent" below, copy the command and run it once.'
-        : "Waiting for the helper…";
-}
-
-// ---- pairing -----------------------------------------------------------------------------------
-
-async function showPairing(type) {
-  const pairing = await chrome.runtime.sendMessage({ type });
-  $("#setup-command").textContent = PAIRING_SETUP_PREFIX + pairing.code;
-  $("#pair-command").textContent = PAIR_COMMAND_PREFIX + pairing.code;
-}
-
-function initPairing() {
-  showPairing(RPC.PAIRING_GET);
-  const reset = $("#reset-pairing");
-  reset.addEventListener("click", async () => {
-    if (!reset.classList.contains("danger")) {
-      reset.classList.add("danger");
-      reset.textContent = "Really reset? Paired helpers will need the new command";
-      setTimeout(() => {
-        reset.classList.remove("danger");
-        reset.textContent = "Reset pairing";
-      }, 5000);
-      return;
-    }
-    reset.classList.remove("danger");
-    reset.textContent = "Reset pairing";
-    await showPairing(RPC.PAIRING_RESET);
-    refreshBridges(true);
-  });
+    ? `${short} was found. You are all set.`
+    : connected()
+      ? `The helper is running but ${short} was not found on this computer.`
+      : "The helper is not installed or not running yet.";
 }
 
 // ---- "Your AI" ---------------------------------------------------------------------------------
@@ -191,7 +156,7 @@ function initSettingsForm() {
       // A key must never be sent to a provider it was not made for, so switching clears it.
       scheduleSave(radio.value === "api" ? { provider: "openrouter", apiKey: "", model: "", baseUrl: "" } : { provider: radio.value });
       renderSettings();
-      refreshBridges(true);
+      refreshHelper(true);
     });
   }
   $("#provider").addEventListener("change", (e) => {
@@ -315,11 +280,10 @@ function initTransfer() {
 
 async function init() {
   initCommands();
-  initPairing();
   initProviderSelect();
   initSettingsForm();
   initTransfer();
-  $("#rescan").addEventListener("click", () => refreshBridges(true));
+  $("#rescan").addEventListener("click", () => refreshHelper(true));
 
   settings = await store.getSettings();
   renderSettings();
@@ -327,9 +291,9 @@ async function init() {
   store.watch(renderMods);
 
   initPermission();
-  refreshBridges(true);
-  // While nothing is connected, look for helpers on every tick so a freshly pasted pairing command shows up at once.
-  setInterval(() => refreshBridges(bridges.length === 0), BRIDGE_POLL_MS);
+  refreshHelper(true);
+  // While not connected, try again on every tick so a freshly installed helper shows up at once.
+  setInterval(() => refreshHelper(!connected()), HELPER_POLL_MS);
 }
 
 init();

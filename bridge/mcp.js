@@ -4,7 +4,7 @@
 import { createInterface } from "node:readline";
 import { AGENT_INSTRUCTIONS } from "../shared/instructions.js";
 import { TOOLS_BY_NAME, errorResult, toMcpTools } from "../shared/tools.js";
-import { BRIDGE_VERSION } from "./hub.js";
+import { BRIDGE_VERSION } from "./version.js";
 
 const SUPPORTED_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 

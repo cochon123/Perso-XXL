@@ -73,7 +73,7 @@ if (mode === "byok") {
   const handlers = {};
   const events = [];
   attachLocalAgents({ on: (type, fn) => (handlers[type] = fn), sendTo: (_ext, message) => events.push(message.event), broadcastRescan() {} });
-  handlers[MSG.AGENT_RUN]({ id: "real-1", agent: "claude", prompt: question, tabId: 1, images: [image] }, { keyId: "e2e" });
+  handlers[MSG.AGENT_RUN]({ id: "real-1", agent: "claude", prompt: question, tabId: 1, images: [image] }, { installId: "0123456789abcdef", instanceId: "image-test" });
   const end = Date.now() + 240_000;
   while (!events.some((e) => e.kind === "done" || e.kind === "error") && Date.now() < end) await new Promise((r) => setTimeout(r, 500));
   const last = events.at(-1);

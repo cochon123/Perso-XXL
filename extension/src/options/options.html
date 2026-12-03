@@ -65,8 +65,8 @@
 
       <div id="local-fields" class="fields" hidden>
         <p id="local-status" role="status"></p>
-        <p>Local AIs run through a small helper. Open a terminal, run this, and leave it open while you use the panel:</p>
-        <div class="command"><code id="serve-command"></code><button type="button" data-copy="#serve-command">Copy</button></div>
+        <p class="hint">Local AIs run through a small helper that your browser starts by itself. It is installed once, by your AI agent.</p>
+        <div class="command"><code id="setup-prompt-local"></code><button type="button" data-copy="#setup-prompt-local">Copy</button></div>
       </div>
       <p id="saved" class="saved" role="status" aria-live="polite"></p>
     </section>
@@ -75,19 +75,14 @@
       <h2 id="agent-title">Use from your AI agent</h2>
       <p>Already use Claude Code, Codex, Cursor or another MCP-capable agent? Let it drive Perso XXL directly, with no API key.</p>
       <p><span id="bridge-pill" class="pill">Checking…</span> <button id="rescan" type="button" class="link">Check again</button></p>
-      <p>Easiest: copy this, paste it in a terminal and run it once. It pairs this browser with your computer and connects every agent it finds.</p>
-      <div class="command"><code id="setup-command"></code><button type="button" data-copy="#setup-command">Copy</button></div>
-      <p class="hint">The code in this command is a private key: anyone who has it can drive your browser through the helper. Keep it to yourself. <button id="reset-pairing" type="button" class="link">Reset pairing</button></p>
+      <p>Easiest: tell your agent</p>
+      <div class="command"><code id="setup-prompt"></code><button type="button" data-copy="#setup-prompt">Copy</button></div>
+      <p class="hint">It installs a small helper for your user account (no admin rights) and connects itself to Claude Code and Codex. Then start a new chat with your agent.</p>
       <details>
-        <summary>Set it up by hand</summary>
-        <p>Pair this browser once (the commands below do not do it for you)</p>
-        <div class="command"><code id="pair-command"></code><button type="button" data-copy="#pair-command">Copy</button></div>
-        <p>Claude Code</p>
-        <div class="command"><code id="claude-command"></code><button type="button" data-copy="#claude-command">Copy</button></div>
-        <p>Codex</p>
-        <div class="command"><code id="codex-command"></code><button type="button" data-copy="#codex-command">Copy</button></div>
-        <p>Any other agent (MCP settings JSON)</p>
-        <div class="command"><pre id="mcp-json"></pre><button type="button" data-copy="#mcp-json">Copy</button></div>
+        <summary>Or run it yourself</summary>
+        <p>In a terminal (needs Node.js 20 or newer)</p>
+        <div class="command"><code id="setup-command"></code><button type="button" data-copy="#setup-command">Copy</button></div>
+        <p class="hint">Any program running as you on this computer can use Perso XXL through the helper, the same as it can read your files. Nothing listens on the network.</p>
       </details>
     </section>
 

@@ -1,32 +1,34 @@
 #!/usr/bin/env node
-// Perso XXL end-to-end test, Firefox edition.
+// Perso XXL end-to-end test, Firefox edition (also runs against Zen: PXXL_FIREFOX=~/.local/share/zen/zen).
 //
-// Chain under test: standalone Firefox (headless, the built dist/firefox extension installed as a
-// temporary add-on) <-> bridge (`node bridge/cli.js mcp`, MCP over stdio, JSON-RPC driven here).
-// The browser is driven with WebDriver BiDi (Firefox's own protocol), not Marionette or Playwright.
+// Chain under test, all real: `node bridge/cli.js setup` into a temp HOME (native messaging manifest in the temp
+// ~/.mozilla/native-messaging-hosts) -> standalone Firefox/Zen (headless, built dist/firefox installed as a
+// temporary add-on, driven with WebDriver BiDi) -> the native host the browser starts -> MCP server
+// (`<installed>/bridge/cli.js mcp`, stdio, JSON-RPC driven here).
 //
 // Usage:
 //   node tests/e2e/firefox.mjs                 # bundle dist/firefox, then run every step
 //   node tests/e2e/firefox.mjs --skip-build    # reuse dist/firefox
-// Env: PXXL_FIREFOX=/path/to/firefox overrides the browser binary
-//      (default ~/.cache/pxxl-firefox/firefox/firefox).
+// Env: PXXL_FIREFOX=/path/to/firefox-or-zen (default ~/.cache/pxxl-firefox/firefox/firefox).
 //
 // Exit code 0 only if every step passed. Screenshots are kept in a temp dir and their paths printed.
 
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { listEndpoints } from "../../bridge/ipc.js";
+import { defaultContext } from "../../bridge/paths.js";
 import { runUiChecks } from "./ui-checks.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
-const BRIDGE = join(ROOT, "bridge", "cli.js");
+const SOURCE_CLI = join(ROOT, "bridge", "cli.js");
 const EXT_DIR = join(ROOT, "dist", "firefox");
 const FIREFOX = process.env.PXXL_FIREFOX ?? join(homedir(), ".cache", "pxxl-firefox", "firefox", "firefox");
 const EXT_ID = "perso-xxl@cochon123.github.io";
@@ -116,10 +118,10 @@ async function startFixture() {
   return { server, url: `${base}/`, strictUrl: `${base}/strict.html` };
 }
 
-// ------------------------------------------------------------------ MCP client over the bridge's stdio
+// ------------------------------------------------------------------ MCP client (stdio) over the installed server
 
-function startBridge(env) {
-  const child = spawn(process.execPath, [BRIDGE, "mcp"], { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+function startMcp(cli, args, env) {
+  const child = spawn(process.execPath, [cli, "mcp", ...args], { cwd: tmpdir(), env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   const logs = [];
   let nextId = 1;
@@ -159,7 +161,12 @@ function startBridge(env) {
     logs,
     request,
     notify: (method, params) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`),
-    call: (name, args = {}) => request("tools/call", { name, arguments: args }),
+    call: (name, args = {}, timeoutMs) => request("tools/call", { name, arguments: args }, timeoutMs),
+    async initialize() {
+      const r = await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "0" } });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+      return r;
+    },
     close() {
       try {
         child.stdin.end();
@@ -259,14 +266,14 @@ async function writeProfile(dir) {
   );
 }
 
-async function launchFirefox(profileDir) {
+async function launchFirefox(profileDir, extraEnv) {
   const port = await freePort();
   const started = Date.now();
   // detached: Firefox forks content processes; we kill the whole group at the end.
   const child = spawn(
     FIREFOX,
     ["-headless", "-no-remote", "-profile", profileDir, `--remote-debugging-port=${port}`, "about:blank"],
-    { env: { ...process.env, MOZ_DISABLE_CONTENT_SANDBOX: "1", MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: "1" }, stdio: ["ignore", "ignore", "pipe"], detached: true },
+    { env: { ...process.env, ...extraEnv, MOZ_DISABLE_CONTENT_SANDBOX: "1", MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: "1" }, stdio: ["ignore", "ignore", "pipe"], detached: true },
   );
   let stderrTail = "";
   child.stderr.on("data", (d) => (stderrTail = (stderrTail + d).slice(-4000)));
@@ -404,66 +411,64 @@ async function main() {
   expect(existsSync(join(EXT_DIR, "manifest.json")), `extension not built at ${EXT_DIR}`);
 
   const { server, url: PAGE_URL, strictUrl: STRICT_URL } = await startFixture();
-  // Pairing secrets go to a throwaway config dir, so the user's real ~/.config/perso-xxl is never touched.
-  const configDir = await mkdtemp(join(tmpdir(), "pxxl-e2e-ff-config-"));
-  const bridgeEnv = { XDG_CONFIG_HOME: configDir };
+  const root = await mkdtemp(join(tmpdir(), "pxxl-e2e-ff-"));
+  const home = join(root, "home");
+  await mkdir(join(home, ".mozilla"), { recursive: true });
+  await mkdir(join(root, "claude"), { recursive: true });
+  await mkdir(join(root, "codex"), { recursive: true });
+  const dirs = { PERSO_XXL_INSTALL_DIR: join(root, "install"), PERSO_XXL_CONFIG_DIR: join(root, "config"), PERSO_XXL_RUN_DIR: join(root, "run") };
+  const installedCli = join(dirs.PERSO_XXL_INSTALL_DIR, "bridge", "cli.js");
+  const browserEnv = { ...process.env, ...dirs, HOME: home, XDG_CONFIG_HOME: join(home, ".config") };
   const profileDir = await mkdtemp(join(tmpdir(), "pxxl-e2e-ff-profile-"));
   let bridge = null;
   let ff = null;
   let bidi = null;
   let fixtureTab = null;
   let optionsTab = null;
-  let pairingCode = null;
-  let pairedAt = null;
-  let connectedAt = null;
 
   try {
     await writeProfile(profileDir);
-    // The bridge must be listening before Firefox starts, so the extension's startup scan finds it.
-    bridge = startBridge(bridgeEnv);
-    await waitFor(() => bridge.logs.some((l) => /listening on ws:/.test(l)), 15_000, 100);
 
-    ff = await launchFirefox(profileDir);
+    await check("0. `setup` (temp HOME) writes the Firefox-family host manifest and installs the helper", async () => {
+      const setupEnv = { ...process.env, ...dirs, HOME: home, CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex") };
+      const out = execFileSync(process.execPath, [SOURCE_CLI, "setup", "--no-wait"], { cwd: tmpdir(), env: setupEnv, encoding: "utf8" });
+      const manifest = JSON.parse(await readFile(join(home, ".mozilla", "native-messaging-hosts", "io.github.cochon123.perso_xxl.json"), "utf8"));
+      expect(manifest.allowed_extensions?.[0] === EXT_ID, `allowed_extensions ${JSON.stringify(manifest.allowed_extensions)}`);
+      expect(existsSync(installedCli), "installed cli.js missing");
+      // Experiment: PXXL_MOVE_MANIFEST=<dir relative to HOME> moves the manifest there, to find out which directories the browser reads.
+      if (process.env.PXXL_MOVE_MANIFEST) {
+        const target = join(home, process.env.PXXL_MOVE_MANIFEST);
+        await mkdir(target, { recursive: true });
+        await rename(join(home, ".mozilla", "native-messaging-hosts", "io.github.cochon123.perso_xxl.json"), join(target, "io.github.cochon123.perso_xxl.json"));
+      }
+      return out.split("\n").filter((l) => /Firefox|Zen/.test(l)).join(" / ");
+    });
+
+    // An MCP client that starts before the browser waits for it.
+    bridge = startMcp(installedCli, [], { ...process.env, ...dirs });
+    await bridge.initialize();
+    const early = bridge.call("list_tabs", {}, 180_000);
+
+    ff = await launchFirefox(profileDir, browserEnv);
     bidi = ff.bidi;
 
-    await check("1. the extension loads as a temporary add-on in Firefox", async () => {
+    await check("1. the extension loads as a temporary add-on", async () => {
       const r = await bidi.send("webExtension.install", { extensionData: { type: "path", path: EXT_DIR } });
       expect(r.extension === EXT_ID, `install returned ${JSON.stringify(r)}`);
-      // Installing opens the settings page (background onInstalled -> openOptionsPage). BiDi may not navigate to
-      // moz-extension:// URLs itself, so the tab that Firefox opened is found in the context tree.
       optionsTab = await waitForExtensionPage(bidi, `${EXT_ORIGIN}/options/options.html`);
       const title = await waitFor(() => bidi.evalIn(optionsTab, "document.title"), 15_000, 200);
-      return `installed ${EXT_ID}; settings page opened at ${EXT_ORIGIN}/options/options.html (title "${title}")`;
+      return `installed ${EXT_ID}; settings page title "${title}"`;
     });
 
-    await check("1a. the settings page shows the pairing command", async () => {
-      const command = await waitFor(() => bidi.evalIn(optionsTab, "document.querySelector('#setup-command')?.textContent"), 15_000, 200);
-      const m = /^npx -y github:cochon123\/Perso-XXL setup --pair (pxxl_[0-9a-f]{64})$/.exec(command ?? "");
-      expect(m, `unexpected pairing command: ${command}`);
-      pairingCode = m[1];
-      const pill = await waitFor(() => bidi.evalIn(optionsTab, "document.querySelector('#bridge-pill')?.textContent"), 15_000, 200);
-      return `setup --pair pxxl_…(64 hex); bridge status says "${pill}"`;
-    });
-
-    await check("1b. the unpaired extension is refused by the bridge", async () => {
-      await waitFor(() => bridge.logs.some((l) => /not paired/.test(l)), 60_000, 200);
-      expect(!bridge.logs.some((l) => /extension connected/.test(l)), "bridge accepted an unpaired extension");
-      return "bridge answered 'not paired' before pairing";
-    });
-
-    await check("2a. `perso-xxl pair <code>` stores the secret (temp XDG_CONFIG_HOME)", async () => {
-      const out = execFileSync(process.execPath, [BRIDGE, "pair", pairingCode], { cwd: ROOT, env: { ...process.env, ...bridgeEnv }, encoding: "utf8" });
-      expect(/Paired with/.test(out), `unexpected output: ${out}`);
-      pairedAt = Date.now();
-      return out.split("\n")[0];
-    });
-
-    await check("2b. the extension connects to the bridge (mutual auth) and the settings page says so", async () => {
-      await waitFor(() => bridge.logs.some((l) => /extension connected/.test(l)), 120_000, 100);
-      connectedAt = Date.now();
-      const line = bridge.logs.find((l) => /extension connected/.test(l));
-      const pill = await waitFor(() => bidi.evalIn(optionsTab, "document.querySelector('#bridge-pill')?.textContent").then((t) => /^Connected/.test(t) && t), 15_000, 200);
-      return `${line.replace("[perso-xxl] ", "")}; connected ${((connectedAt - pairedAt) / 1000).toFixed(1)} s after pairing; settings: "${pill}"`;
+    let hostPid = null;
+    await check("2. the extension connects to the host the browser starts; the early MCP call completes; settings says so", async () => {
+      const r = await early;
+      expect(!r.isError, textOf(r));
+      const pill = await waitFor(() => bidi.evalIn(optionsTab, "document.querySelector('#bridge-pill')?.textContent").then((t) => /^Helper connected/.test(t) && t), 30_000, 200);
+      const [endpoint] = listEndpoints({ ...defaultContext(), env: { ...process.env, ...dirs } });
+      expect(endpoint, "no host socket in the run dir");
+      hostPid = endpoint.pid;
+      return `${((Date.now() - ff.started) / 1000).toFixed(1)} s after launch; host pid ${hostPid}; "${pill}"`;
     });
 
     // -------- MCP steps (through the bridge's stdio, as an agent would)
@@ -472,8 +477,7 @@ async function main() {
       const r = await bridge.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e-firefox", version: "0" } });
       expect(r.serverInfo?.name === "perso-xxl", `serverInfo ${JSON.stringify(r.serverInfo)}`);
       expect(typeof r.instructions === "string" && r.instructions.length > 100, "missing agent instructions");
-      bridge.notify("notifications/initialized", {});
-      return `protocol ${r.protocolVersion}, ${r.instructions.length} chars of instructions`;
+            return `protocol ${r.protocolVersion}, ${r.instructions.length} chars of instructions`;
     });
 
     await check("3b. tools/list returns the 11 tools", async () => {
@@ -606,6 +610,15 @@ async function main() {
       return `${Math.round((img.data.length * 3) / 4 / 1024)} KiB PNG`;
     });
 
+    await check("3o. the event page stays alive with the native port open (45 s idle, same host process, no reconnect)", async () => {
+      await sleep(45_000);
+      const [endpoint] = listEndpoints({ ...defaultContext(), env: { ...process.env, ...dirs } });
+      expect(endpoint?.pid === hostPid, `host pid changed: ${hostPid} -> ${endpoint?.pid}`);
+      const r = await bridge.call("list_tabs", {});
+      expect(!r.isError, textOf(r));
+      return `host pid ${hostPid} unchanged; list_tabs ok`;
+    });
+
     // -------- chat panel in Firefox
 
     await check("4a. the panel page loads as an extension page (moz-extension panel/panel.html)", async () => {
@@ -694,11 +707,15 @@ async function main() {
         page: {
           eval: (expression) => bidi.evalIn(fixtureTab, expression),
           move: (x, y) => perform([pointer(at(x, y))]),
-          click: (x, y, { shift = false } = {}) =>
-            perform([
-              ...(shift ? [{ type: "key", id: "kb", actions: [{ type: "keyDown", value: KEYS.Shift }, { type: "pause", duration: 0 }, { type: "pause", duration: 0 }, { type: "pause", duration: 0 }, { type: "keyUp", value: KEYS.Shift }] }] : []),
-              pointer(...(shift ? [{ type: "pause", duration: 0 }] : []), at(x, y), { type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 }),
-            ]),
+          async click(x, y, { shift = false } = {}) {
+            const shiftKey = (type) => perform([{ type: "key", id: "kb", actions: [{ type, value: KEYS.Shift }] }]);
+            if (shift) await shiftKey("keyDown");
+            try {
+              await perform([pointer(at(x, y), { type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 })]);
+            } finally {
+              if (shift) await shiftKey("keyUp");
+            }
+          },
           key: (name) => perform([{ type: "key", id: "kb", actions: [{ type: "keyDown", value: KEYS[name] }, { type: "keyUp", value: KEYS[name] }] }]),
         },
         panel: {
@@ -756,7 +773,7 @@ async function main() {
     }
     await new Promise((resolve) => server.close(resolve));
     await rm(profileDir, { recursive: true, force: true }).catch(() => {});
-    await rm(configDir, { recursive: true, force: true }).catch(() => {});
+    await rm(root, { recursive: true, force: true }).catch(() => {});
   }
 
   log(`screenshots kept in ${SCREENSHOT_DIR}`);
