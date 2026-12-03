@@ -4,6 +4,9 @@
 
 import { RPC } from "../common/messages.js";
 
+/** Most picked elements a request may name. */
+const MAX_IDS = 100;
+
 export const PANEL_PAGE = "panel/panel.html";
 
 /** Messages from the panel to its tab's content script. */
@@ -25,12 +28,20 @@ export const isPanelSender = (sender, panelUrl) =>
 
 export function createPanelRelay({ tabs, panelUrl }) {
   return {
-    /** Forward a panel request to the content script of the sender's tab. Returns whether it was one. */
-    handle(message, sender) {
+    /**
+     * Forward a panel request to the content script of the sender's tab. Returns whether it was one.
+     * `respond({ok})` is called once the content script has handled it (so the panel can wait for a change to
+     * the picked elements to have happened), or with `ok: false` when it could not be delivered.
+     */
+    handle(message, sender, respond = () => {}) {
       if (!FORWARDED.has(message?.type) || !isPanelSender(sender, panelUrl)) return false;
       const forwarded = { type: message.type };
       if (Number.isInteger(message.id)) forwarded.id = message.id;
-      tabs.sendMessage(sender.tab.id, forwarded, { frameId: 0 }).catch(() => {});
+      if (Array.isArray(message.ids) && message.ids.length <= MAX_IDS && message.ids.every(Number.isInteger)) forwarded.ids = message.ids;
+      tabs.sendMessage(sender.tab.id, forwarded, { frameId: 0 }).then(
+        () => respond({ ok: true }),
+        () => respond({ ok: false }),
+      );
       return true;
     },
     /**

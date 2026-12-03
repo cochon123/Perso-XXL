@@ -90,10 +90,7 @@ const pairingInfo = ({ secret, keyId }) => ({ code: formatPairCode(secret), keyI
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (panelRelay.handleState(message, sender)) return false;
-  if (panelRelay.handle(message, sender)) {
-    sendResponse({ ok: true });
-    return false;
-  }
+  if (panelRelay.handle(message, sender, sendResponse)) return true;
   switch (message?.type) {
     case RPC.PANEL_OPENED:
       bridges.scan();

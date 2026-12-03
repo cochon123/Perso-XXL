@@ -3,10 +3,16 @@
 // The background and the bridge check again; this is where the user gets a clear message about what was refused.
 
 import {
+  HEADER_BYTES,
   IMAGE_MIME_TYPES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_DIMENSION,
   MAX_IMAGES,
+  MAX_TOTAL_IMAGE_BYTES,
+  base64Bytes,
+  dimensionProblem,
+  imageDimensionsOf,
+  sniffBytes,
   sniffImageType,
 } from "../../../shared/images.js";
 
@@ -58,6 +64,12 @@ export async function normalizeImage(file, codec = browserCodec) {
   if (!IMAGE_MIME_TYPES.includes(file.type)) throw new ImageRefused(`${name}: ${UNSUPPORTED}`);
   if (file.size > MAX_INPUT_BYTES) throw new ImageRefused(`${name} is too large (over ${MAX_INPUT_BYTES / 1024 / 1024} MB).`);
 
+  // Look at the header before decoding anything: a small file can still be a gigantic image.
+  const head = new Uint8Array(await file.slice(0, HEADER_BYTES).arrayBuffer());
+  if (sniffBytes(head) !== file.type) throw new ImageRefused(`${name} could not be read as an image.`);
+  const problem = dimensionProblem(imageDimensionsOf(head));
+  if (problem) throw new ImageRefused(`${name}: ${problem}.`);
+
   let bitmap;
   try {
     bitmap = await codec.decode(file);
@@ -86,19 +98,27 @@ export async function normalizeImage(file, codec = browserCodec) {
 }
 
 /**
- * Normalize `files` for a composer that already holds `have` images.
- * Returns `{images, errors}`: what can be attached, and one message per refusal.
+ * Normalize `files` for a composer that already holds the images `have`. Both the per-image and the total limit
+ * of shared/images.js apply (the background checks the same ones). Returns `{images, errors}`: what can be
+ * attached, and one message per refusal.
  */
-export async function takeImages(files, have = 0, codec = browserCodec) {
+export async function takeImages(files, have = [], codec = browserCodec) {
   const images = [];
   const errors = [];
+  let total = have.reduce((sum, image) => sum + base64Bytes(image.data), 0);
   for (const file of files) {
-    if (have + images.length >= MAX_IMAGES) {
+    if (have.length + images.length >= MAX_IMAGES) {
       errors.push(`You can attach at most ${MAX_IMAGES} images to one message.`);
       break;
     }
     try {
-      images.push(await normalizeImage(file, codec));
+      const image = await normalizeImage(file, codec);
+      total += base64Bytes(image.data);
+      if (total > MAX_TOTAL_IMAGE_BYTES) {
+        errors.push(`The images are too large together (the limit is ${MAX_TOTAL_IMAGE_BYTES / 1024 / 1024} MB). Remove one first.`);
+        break;
+      }
+      images.push(image);
     } catch (error) {
       if (!(error instanceof ImageRefused)) throw error;
       errors.push(error.message);

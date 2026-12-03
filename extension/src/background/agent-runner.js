@@ -5,6 +5,7 @@ import { imagesNote } from "../../../shared/images.js";
 import { PAIRING_WHERE, SERVE_COMMAND } from "../common/commands.js";
 import { hasDataConsent } from "../common/data-consent.js";
 import { API_PROVIDERS, LOCAL_PROVIDERS, isConfigured, isLocalProvider, resolveEndpoint } from "../common/providers.js";
+import { FEATURES } from "../../../shared/protocol.js";
 import { toolLabel } from "../common/tool-labels.js";
 import { AgentAbort, runOpenAiAgent } from "./agent-openai.js";
 
@@ -17,6 +18,8 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
   /** Drive a local CLI via a bridge; resolves with its final text. */
   function runLocal({ agent, prompt, tabId, images, signal, emit }) {
     return new Promise((resolve, reject) => {
+      // Stop or navigation may have come while we were looking for a bridge.
+      if (signal.aborted) return reject(new AgentAbort());
       let lastText = "";
       const run = bridges.startAgentRun({
         agent,
@@ -81,6 +84,14 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
         // A bridge that started a moment ago may not be connected yet.
         if (!bridges.findAgent(agent)) await bridges.scan();
         if (!bridges.findAgent(agent)) return emit(missingBridgeEvent(agent));
+        if (signal.aborted) return emit({ kind: "done", text: "", cancelled: true });
+        if (images.length && !bridges.findAgent(agent, { feature: FEATURES.IMAGES })) {
+          return emit({
+            kind: "error",
+            message: `The Perso XXL helper running on your computer is out of date and cannot pass images on. Update it (stop it and start it again with ${SERVE_COMMAND}), or send your message without the image.`,
+          });
+        }
+        emit({ kind: "accepted" }); // from here on the message is the conversation's, not the draft's
         reply = await runLocal({ agent, prompt: asConversation(past, text), tabId: tab.id, images, signal, emit });
       } else {
         if (!(await dataConsent())) {
@@ -91,6 +102,7 @@ export function createAgentRunner({ store, history, dispatcher, bridges, fetchFn
           });
         }
         const host = new URL(tab.url).hostname;
+        emit({ kind: "accepted" });
         reply = await runOpenAiAgent({
           endpoint: resolveEndpoint(settings),
           history: past,

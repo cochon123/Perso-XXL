@@ -24,7 +24,8 @@ beforeEach(() => {
   onCancel = vi.fn();
   onDone = vi.fn();
   overlay = createOverlay({ document, mode: "open" });
-  picker = createPicker({ document, window, overlay, onPick, onDone, onCancel });
+  // happy-dom events are never "trusted"; the real default is exercised below.
+  picker = createPicker({ document, window, overlay, onPick, onDone, onCancel, isTrusted: () => true });
 });
 
 /** Our nodes live in the overlay's shadow root, out of reach of the page's own queries. */
@@ -102,6 +103,30 @@ describe("createPicker", () => {
     expect(onDone).toHaveBeenCalledTimes(1);
     expect(onCancel).not.toHaveBeenCalled();
     expect(picker.isActive()).toBe(false);
+  });
+
+  it("ignores events a page script dispatched (isTrusted false) and lets the page have them", () => {
+    const real = createPicker({ document, window, overlay, onPick, onDone, onCancel }); // default trust check
+    real.start();
+    const pageHandler = vi.fn();
+    document.getElementById("link").addEventListener("click", pageHandler);
+    const click = fire(document.getElementById("text"), "click");
+    fire(document.getElementById("text"), "click", { shiftKey: true });
+    fire(document.getElementById("text"), "mousemove");
+    for (const key of ["Escape", "Enter"]) document.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    expect(onPick).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(real.isActive()).toBe(true);
+    expect(click.defaultPrevented).toBe(false); // not swallowed: it is the page's own event
+    expect(overlayRoot().querySelector(".hover").style.display).toBe("none");
+    // The same events, when they are the user's, work.
+    const trusted = createPicker({ document, window, overlay, onPick, onDone, onCancel, isTrusted: (e) => e.type !== "never" });
+    real.stop();
+    trusted.start();
+    fire(document.getElementById("text"), "click");
+    expect(onPick).toHaveBeenCalledTimes(1);
+    trusted.stop();
   });
 
   it("does nothing after stop", () => {

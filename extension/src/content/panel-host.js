@@ -46,7 +46,7 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
-export function createPanelHost({ runtime = chrome.runtime, overlayMode = "closed" } = {}) {
+export function createPanelHost({ runtime = chrome.runtime, overlayMode = "closed", isTrusted } = {}) {
   let shadow = null; // built on first open
   let box = null;
   let frame = null;
@@ -166,6 +166,7 @@ export function createPanelHost({ runtime = chrome.runtime, overlayMode = "close
       document,
       window,
       overlay,
+      isTrusted,
       onPick: (node, { additive }) => {
         const known = picked.find((entry) => entry.el === node);
         if (known && additive) {
@@ -296,7 +297,9 @@ export function createPanelHost({ runtime = chrome.runtime, overlayMode = "close
           marks.reveal(message.id);
           return true;
         case RPC.PICKER_CLEAR:
-          clearPicked();
+          // `ids`: only what one finished message used. Without: everything.
+          if (Array.isArray(message.ids)) removePicked(message.ids);
+          else clearPicked();
           return true;
         default:
           return false;

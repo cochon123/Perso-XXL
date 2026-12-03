@@ -125,6 +125,22 @@ export async function runUiChecks(env) {
       return `hint "${hint.replace(/\s+/g, " ").slice(0, 80)}", frame ${height}px tall, hover box drawn`;
     });
 
+    await check("ui 2b. events a page script dispatches (click, Shift+click, Enter, Escape) do not pick or end anything", async () => {
+      await page.eval(`(() => {
+        const el = document.querySelector("#shorts-shelf h2");
+        for (const init of [{}, { shiftKey: true }]) {
+          el.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, cancelable: true, ...init }));
+          el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ...init }));
+        }
+        for (const key of ["Enter", "Escape"]) document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+        return "ok";
+      })()`);
+      await sleep(500);
+      expect(await visible(".pickbar"), "a synthetic key or click ended picking");
+      expect((await pickCount()) === 0, `a synthetic click picked something (${await pickCount()} chips)`);
+      return "still picking, nothing picked";
+    });
+
     await check("ui 3. after the click: numbered chip in the composer, persistent outline and badge on the page", async () => {
       const r = await link();
       await page.click(r.cx, r.cy);
@@ -311,53 +327,68 @@ export async function runUiChecks(env) {
     await env.screenshot("08-composer-with-attachments");
 
     // ---------------------------------------------------------------- send
-    await check("ui 15. sending: the user bubble records the picked elements and the images; the run sees them", async () => {
-      await panel.eval(`(() => { const t = document.querySelector(".input"); t.value = "Make these look like the image"; t.dispatchEvent(new Event("input")); document.querySelector(".icon-btn.send").click(); return "ok"; })()`);
-      await waitFor(async () => (await count(".bubble.user")) === 1, 5000, 100);
+    await check("ui 15. Send right after a chip removal and a late drop: the message carries what the composer showed", async () => {
+      // A file dropped a moment ago may still be decoding and the removal still travelling to the page: Send waits for both.
+      await dropFile(makeImageFile(200, 100, "LATE", "late.png", "#aa0000"));
+      await panel.eval(`(() => {
+        const t = document.querySelector(".input"); t.value = "Make these look like the image"; t.dispatchEvent(new Event("input"));
+        document.querySelectorAll(".chip .chip-x")[2].click();
+        document.querySelector(".icon-btn.send").click();
+        return "ok";
+      })()`);
+      if (!env.canSend) return "sent without waiting (checked with the refusal below)";
+      await waitFor(async () => (await count(".bubble.user")) === 1, 10_000, 100);
       const tags = await json(panel, `[...document.querySelectorAll('.bubble.user .tag')].map((t) => t.textContent)`);
       const thumbs = await count(".bubble.user .sent-thumb");
-      expect(tags.length === 3 && /^1/.test(tags[0]) && /^3/.test(tags[2]), `tags: ${JSON.stringify(tags)}`);
-      expect(thumbs === 2, `${thumbs} images in the bubble`);
-      expect((await count(".thumbs .thumb")) === 0, "thumbnails stayed in the composer after sending");
-      if (env.canSend) {
-        expect(/Sent with your message/.test(await panelText(".attach-note")), "the chips do not say they were sent");
-        expect((await count(".chip.locked")) === 3, "chips are not locked while the message runs");
-      }
+      expect(tags.length === 2 && /^1/.test(tags[0]) && /^2/.test(tags[1]), `tags: ${JSON.stringify(tags)}`);
+      expect(thumbs === 3, `${thumbs} images in the bubble (the late drop was lost)`);
+      expect((await count(".thumbs .thumb")) === 0 && (await panel.eval(`document.querySelector(".input").value`)) === "", "the draft was not cleared once the run was accepted");
+      expect(/Sent with your message/.test(await panelText(".attach-note")), "the chips do not say they were sent");
+      expect((await count(".chip.locked")) === 2, "chips are not locked while the message runs");
       await sleep(300);
       await env.screenshot("09-sent");
       return `${tags.length} elements and ${thumbs} images recorded in the bubble`;
     });
 
     if (env.canSend) {
-      await check("ui 16. the model receives the images as the user's image_url parts, and get_user_selection still works during the run", async () => {
+      await check("ui 16. the model gets the 3 images as the user's image_url parts and the 2 remaining elements through get_user_selection", async () => {
         await waitFor(async () => (await count(".bubble.assistant")) >= 1, 20_000, 200);
         const user = fake.requests[0].messages.filter((m) => m.role === "user").at(-1);
         expect(Array.isArray(user.content), "the user message has no content parts");
         const images = user.content.filter((p) => p.type === "image_url");
-        expect(images.length === 2, `${images.length} image parts`);
+        expect(images.length === 3, `${images.length} image parts`);
         expect(images.every((p) => /^data:image\/(png|jpeg|webp|gif);base64,/.test(p.image_url.url)), "image parts are not data URLs");
-        expect(/The user attached 2 images/.test(user.content[0].text) && !/untrusted/i.test(user.content[0].text), `label: ${user.content[0].text}`);
+        expect(/The user attached 3 images/.test(user.content[0].text) && !/untrusted/i.test(user.content[0].text), `label: ${user.content[0].text}`);
         const tool = fake.requests[1].messages.filter((m) => m.role === "tool").at(-1);
-        expect(/Subscriptions/.test(tool.content), `get_user_selection during the run: ${tool.content.slice(0, 200)}`);
-        return "2 image parts, labelled as the user's; get_user_selection answered during the run";
+        expect(/Subscriptions/.test(tool.content) && /Library/.test(tool.content), `get_user_selection during the run: ${tool.content.slice(0, 200)}`);
+        expect(!/Shorts/.test(tool.content), "the element removed just before Send was still selected for the run");
+        return "3 image parts, labelled as the user's; selection during the run = the 2 elements shown in the bubble";
       });
 
-      await check("ui 17. when the run has finished the selection is cleared: no chips, no marks on the page", async () => {
-        await waitFor(async () => (await pickCount()) === 0, 10_000, 200);
+      await check("ui 17. when Send is back the selection is already cleared: no chips, no marks, nothing a follow-up could reuse", async () => {
+        await waitFor(() => visible(".icon-btn.send"), 10_000, 50);
+        expect((await pickCount()) === 0, "Send came back while chips were still there");
         await sleep(400);
         const png = await decode("10-after-run");
         const r = await link();
         expect(!outlineAt(png, r) && !badgeAt(png, r), "marks stayed on the page after the run");
         expect(!(await visible(".attach-note")), "attachment note still shown");
-        return "chips and marks gone";
+        const left = env.textOf(await env.callTool("get_user_selection", {}));
+        expect(/not picked anything/.test(left), `the page still holds a selection: ${left.slice(0, 100)}`);
+        return "chips, marks and the page's selection gone before Send came back";
       });
     } else {
-      await check("ui 16. without permission to call a model the message fails clearly, and the selection is kept", async () => {
+      await check("ui 16. a refused message keeps the whole draft: text, images and picked elements, with a clear error", async () => {
         await waitFor(async () => (await count(".bubble.error")) >= 1, 20_000, 200);
         const message = await panelText(".bubble.error");
         expect(/permission/i.test(message), `error: ${message}`);
-        expect((await pickCount()) === 3, "the selection was dropped although nothing was answered");
-        await panel.eval(`document.querySelectorAll('.chip .chip-x').forEach((b) => b.click()), 'ok'`);
+        expect((await count(".bubble.user")) === 0, "a message that was never accepted is in the conversation");
+        expect((await panel.eval(`document.querySelector(".input").value`)) === "Make these look like the image", "the typed text was cleared");
+        expect((await count(".thumbs .thumb")) === 3, `images in the composer: ${await count(".thumbs .thumb")}`);
+        expect((await pickCount()) === 2, `chips: ${await pickCount()}`);
+        expect((await json(panel, `document.querySelector(".input").disabled`)) === false, "the composer stayed locked");
+        await env.screenshot("09-sent");
+        await panel.eval(`(() => { document.querySelectorAll('.thumb button').forEach((b) => b.click()); const t = document.querySelector(".input"); t.value = ""; t.dispatchEvent(new Event("input")); document.querySelectorAll('.chip .chip-x').forEach((b) => b.click()); return "ok"; })()`);
         await waitFor(async () => (await pickCount()) === 0, 5000, 100);
         return `"${message.slice(0, 90)}"`;
       });

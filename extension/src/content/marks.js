@@ -39,6 +39,7 @@ export function createMarks({ window, overlay, onGone = () => {} }) {
   };
 
   function watch() {
+    overlay.ensure(); // the page may have removed our layer
     const gone = [...marks].filter(([, mark]) => !mark.el.isConnected).map(([id]) => id);
     if (gone.length) onGone(gone);
     else placeAll();

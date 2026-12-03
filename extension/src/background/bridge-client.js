@@ -2,7 +2,7 @@
 // A bridge is a small node process on 127.0.0.1; several can run at once, one per port.
 
 import { bridgeProof, extensionProof, isNonce, newNonce, safeEqual } from "../../../shared/pairing.js";
-import { HOST, MSG, PING_INTERVAL_MS, PORTS, PROTOCOL_VERSION } from "../../../shared/protocol.js";
+import { FEATURES, HOST, MSG, PING_INTERVAL_MS, PORTS, PROTOCOL_VERSION } from "../../../shared/protocol.js";
 
 /** A bridge has this long to complete the pairing handshake. */
 const HANDSHAKE_TIMEOUT_MS = 2000;
@@ -55,6 +55,7 @@ export function createBridgeClient({
       protocol: message.protocol,
       bridgeVersion: message.bridgeVersion,
       agents: Array.isArray(message.agents) ? message.agents : [],
+      features: Array.isArray(message.features) ? message.features : [],
     };
     unpairedPorts.delete(conn.port);
     markReady();
@@ -154,15 +155,18 @@ export function createBridgeClient({
   }
 
   /** The connected bridge that found this local CLI, preferring a `serve` bridge. A tab-locked one belongs to another chat. */
-  function findAgent(agent) {
-    const candidates = [...connections.values()].filter((c) => c.info && !c.lock && c.info.agents.includes(agent));
+  function findAgent(agent, { feature } = {}) {
+    const candidates = [...connections.values()].filter(
+      (c) => c.info && !c.lock && c.info.agents.includes(agent) && (!feature || c.info.features.includes(feature)),
+    );
     return candidates.find((c) => c.info.role === "serve") ?? candidates[0] ?? null;
   }
 
   /** Start a local CLI run through a bridge. `onEvent` receives agent_event payloads. */
   function startAgentRun({ agent, prompt, tabId, images = [], onEvent }) {
-    const conn = findAgent(agent);
-    if (!conn) throw new Error(`No connected bridge can run ${agent}.`);
+    // A helper that predates image support would run the prompt and silently drop the images.
+    const conn = findAgent(agent, images.length ? { feature: FEATURES.IMAGES } : {});
+    if (!conn) throw new Error(`No connected bridge can run ${agent}${images.length ? " with images" : ""}.`);
     const id = crypto.randomUUID();
     runs.set(id, { conn, onEvent });
     send(conn.ws, { type: MSG.AGENT_RUN, id, agent, prompt, tabId, ...(images.length && { images }) });

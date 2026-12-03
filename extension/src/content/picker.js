@@ -34,7 +34,7 @@ export function resolvePickTarget(node) {
  * was picked, `onDone`); Escape abandons it (`onCancel`). Only the hover box is drawn here: picked elements are
  * marked by marks.js.
  */
-export function createPicker({ document, window, overlay, onPick, onDone = () => {}, onCancel }) {
+export function createPicker({ document, window, overlay, onPick, onDone = () => {}, onCancel, isTrusted = (event) => event.isTrusted }) {
   let active = false;
   let hovered = null;
   let box = null;
@@ -61,6 +61,11 @@ export function createPicker({ document, window, overlay, onPick, onDone = () =>
     document.addEventListener(type, handler, true);
     cleanups.push(() => document.removeEventListener(type, handler, true));
   }
+
+  /** Page scripts can dispatch any event; only the user's own input may change what is picked. */
+  const only = (handler) => (event) => {
+    if (isTrusted(event)) handler(event);
+  };
 
   const swallow = (event) => {
     event.preventDefault();
@@ -100,11 +105,11 @@ export function createPicker({ document, window, overlay, onPick, onDone = () =>
     box = overlay.create("hover");
     label = overlay.create("label");
     showHover(null);
-    listen("mousemove", onMove);
-    listen("mouseout", (event) => event.relatedTarget || showHover(null)); // the pointer left the page
-    listen("click", onClick);
-    listen("keydown", onKeyDown);
-    SWALLOWED_EVENTS.forEach((type) => listen(type, swallow));
+    listen("mousemove", only(onMove));
+    listen("mouseout", only((event) => event.relatedTarget || showHover(null))); // the pointer left the page
+    listen("click", only(onClick));
+    listen("keydown", only(onKeyDown));
+    SWALLOWED_EVENTS.forEach((type) => listen(type, only(swallow)));
     window.addEventListener("scroll", repositionHover, true);
     window.addEventListener("resize", repositionHover);
     cleanups.push(() => {

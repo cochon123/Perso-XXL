@@ -73,9 +73,16 @@ function createPanel({ store }) {
   let chips = []; // elements picked on the page: [{id, label}], owned by the content script
   let picking = false; // the picker is running in the page
   let attachments = []; // images for the next message: [{mimeType, data, name}]
+  let attaching = Promise.resolve(); // pasted/dropped files are processed one batch at a time, in order
+  let attachingCount = 0;
+  let selectionOps = Promise.resolve(); // changes to the picked elements the page has not acknowledged yet
+  const removing = new Set(); // picked-element ids removed here whose removal the page has not confirmed in its state
+  let submitTurn = 0; // bumped by Stop/new chat so a send that is still waiting for pending work gives up
+  let run = null; // the message being sent or answered: {text, picks, images, committed}
   let noticeTimer = 0;
   let pendingDelete = null;
 
+  /** Resolves with the content script's answer once it handled the request (undefined when it cannot be reached). */
   const sendToPage = (type, extra = {}) => chrome.runtime.sendMessage({ type, ...extra }).catch(() => {});
 
   function mount() {
@@ -101,7 +108,10 @@ function createPanel({ store }) {
     // Relayed by the background, which checked that it came from the top frame of this very tab.
     if (sender.id !== chrome.runtime.id || sender.tab || tabId == null || message.tabId !== tabId) return;
     pageUrl = String(message.url ?? "");
-    chips = Array.isArray(message.chips) ? message.chips : [];
+    const incoming = Array.isArray(message.chips) ? message.chips : [];
+    // A removal made here shows up in the page's state a moment later; until then do not bring the chip back.
+    for (const id of [...removing]) if (!incoming.some((chip) => chip.id === id)) removing.delete(id);
+    chips = incoming.filter((chip) => !removing.has(chip.id));
     picking = Boolean(message.picking);
     renderPicking();
     renderChips();
@@ -318,25 +328,42 @@ function createPanel({ store }) {
     ui.input.style.height = `${Math.min(ui.input.scrollHeight, 120)}px`;
   }
 
-  function submit() {
-    const typed = ui.input.value.trim();
-    if ((!typed && !attachments.length) || running || configured === false) return;
-    const sent = { picks: chips.slice(), images: attachments };
+  /**
+   * Send the draft. Nothing is cleared until the background accepted the run (event "accepted"): a refusal (no
+   * helper, bad image, no consent...) leaves text, images and picked elements where they were.
+   */
+  async function submit() {
+    if (running || configured === false) return;
+    if (!ui.input.value.trim() && !attachments.length && !attachingCount) return;
+    setRunning(true); // locks the draft while it is completed
+    const turn = ++submitTurn;
+    // Pending work first: files still being decoded and picked-element changes the page has not acknowledged.
+    await attaching;
+    await selectionOps;
+    if (turn !== submitTurn) return; // Stop (or a new chat) while waiting
+    const text = ui.input.value.trim();
+    if (!text && !attachments.length) return setRunning(false);
+    run = { text, picks: chips.slice(), images: attachments.slice(), committed: false };
+    const hint = run.picks.length
+      ? `\n\n[The user picked ${run.picks.length} element(s) on the page with the picker. Call get_user_selection to see them.]`
+      : "";
+    startRun((text || IMAGE_ONLY_PROMPT) + hint, run.images);
+  }
+
+  /** The background took the message: now it belongs to the conversation, not the draft. */
+  function commitRun() {
+    if (!run || run.committed) return;
+    run.committed = true;
     ui.input.value = "";
     autosize();
     attachments = [];
     renderAttachments();
     showNotice([]);
-    addUserBubble(typed, sent);
-    const hint = sent.picks.length
-      ? `\n\n[The user picked ${sent.picks.length} element(s) on the page with the picker. Call get_user_selection to see them.]`
-      : "";
-    startRun((typed || IMAGE_ONLY_PROMPT) + hint, sent.images);
+    addUserBubble(run.text, run);
   }
 
   function startRun(prompt, images) {
     lastAssistantText = "";
-    setRunning(true);
     const current = chrome.runtime.connect({ name: AGENT_PORT });
     port = current;
     current.onMessage.addListener(onAgentEvent);
@@ -345,14 +372,16 @@ function createPanel({ store }) {
       port = null;
       if (running) {
         finishActivity();
-        setRunning(false);
-        addError("Lost the connection to Perso XXL. Please send your message again.");
+        const kept = run && !run.committed;
+        endRun({ clear: false });
+        addError(kept ? "Lost the connection to Perso XXL. Your message is still in the box; send it again." : "Lost the connection to Perso XXL. Please send your message again.");
       }
     });
     current.postMessage({ type: "run", text: prompt, images: images.map(({ mimeType, data }) => ({ mimeType, data })) });
   }
 
   function onAgentEvent(event) {
+    if (event.kind !== "error" && !(event.kind === "done" && event.cancelled)) commitRun(); // "accepted", or anything that implies it
     switch (event.kind) {
       case "text":
         finishActivity();
@@ -366,32 +395,42 @@ function createPanel({ store }) {
         finishActivity(event.label ?? undefined);
         break;
       case "done":
-        finishRun();
-        if (event.cancelled) addMessage(h("div", { class: "note" }, "Stopped."));
-        else {
-          // The picked elements belonged to the message that has now been answered (the agent may have asked for
-          // them at any point during the run, so not earlier).
-          if (chips.length) sendToPage(RPC.PICKER_CLEAR);
+        if (event.cancelled) {
+          addMessage(h("div", { class: "note" }, "Stopped."));
+          endRun({ clear: false });
+        } else {
           if (event.text && event.text !== lastAssistantText) addBubble("assistant", event.text);
+          // The picked elements belonged to the message that has now been answered (the agent may have asked for
+          // them at any point during the run, so not earlier). Only that message's elements go; Send stays locked
+          // until the page has dropped them, so a follow-up cannot pick them up again.
+          endRun({ clear: true });
         }
         break;
       case "error":
-        finishRun();
+        endRun({ clear: false });
         if (event.code === "not_configured") refreshStatus();
         else addError(event.message, event.command);
         break;
     }
   }
 
-  function finishRun() {
+  /** Close the port and unlock the composer (after the selection of an answered message has been cleared). */
+  async function endRun({ clear }) {
     finishActivity();
-    setRunning(false);
     const finished = port;
     port = null;
     finished?.disconnect();
+    const finishedRun = run;
+    if (clear && finishedRun?.picks.length) await dropChips(finishedRun.picks.map(({ id }) => id), { all: true });
+    if (run === finishedRun) run = null;
+    setRunning(false);
   }
 
   function cancelRun() {
+    if (!port && running && !run) {
+      submitTurn += 1;
+      setRunning(false);
+    }
     port?.postMessage({ type: "cancel" });
   }
 
@@ -432,8 +471,20 @@ function createPanel({ store }) {
         h("span", { class: "num" }, String(index + 1)),
         h("span", { class: "chip-label" }, label),
       ),
-      locked ? null : h("button", { type: "button", class: "chip-x", "aria-label": `Remove element ${index + 1}`, onClick: () => sendToPage(RPC.PICKER_REMOVE, { id }) }, "×"),
+      locked ? null : h("button", { type: "button", class: "chip-x", "aria-label": `Remove element ${index + 1}`, onClick: () => dropChips([id]) }, "×"),
     );
+  }
+
+  /**
+   * Take picked elements out of the selection, here at once and in the page in order. `all`: these are every element
+   * a finished message used (one request); otherwise a single chip's ×.
+   */
+  function dropChips(ids, { all = false } = {}) {
+    ids.forEach((id) => removing.add(id));
+    chips = chips.filter((chip) => !ids.includes(chip.id));
+    renderChips();
+    selectionOps = selectionOps.then(() => (all ? sendToPage(RPC.PICKER_CLEAR, { ids }) : sendToPage(RPC.PICKER_REMOVE, { id: ids[0] })));
+    return selectionOps;
   }
 
   function renderChips() {
@@ -475,12 +526,23 @@ function createPanel({ store }) {
     if (messages.length) noticeTimer = setTimeout(() => showNotice([]), NOTICE_MS);
   }
 
-  async function attachFiles(files) {
-    if (running || !files.length) return;
-    const { images, errors } = await takeImages(files, attachments.length);
-    attachments = [...attachments, ...images];
-    renderAttachments();
-    showNotice(errors);
+  /** Batches run one after the other, so quotas are checked against everything already attached. */
+  function attachFiles(files) {
+    if (running || !files.length) return attaching;
+    attachingCount += 1;
+    attaching = attaching.then(async () => {
+      try {
+        const { images, errors } = await takeImages(files, attachments);
+        attachments = [...attachments, ...images];
+        renderAttachments();
+        showNotice(errors);
+      } catch {
+        showNotice(["Could not read that image."]);
+      } finally {
+        attachingCount -= 1;
+      }
+    });
+    return attaching;
   }
 
   /** Images on the clipboard (a screenshot, "copy image") are attached; anything with text is pasted as text as usual. */

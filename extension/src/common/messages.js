@@ -25,7 +25,7 @@ export const RPC = Object.freeze({
   /** `{id}`: emphasize that picked element on the page (no id: stop emphasizing) / scroll it into view. */
   PICKER_HIGHLIGHT: "pxxl:picker-highlight",
   PICKER_REVEAL: "pxxl:picker-reveal",
-  /** Forget every picked element (the message that used them has finished). */
+  /** Forget picked elements: `{ids}` the ones one finished message used, or all without `ids`. */
   PICKER_CLEAR: "pxxl:picker-clear",
   /**
    * content → panel: `{type, open, url, picking, chips: [{id, label}]}`, sent with `runtime.sendMessage` whenever the

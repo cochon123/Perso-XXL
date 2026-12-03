@@ -6,6 +6,9 @@ import { INVOCATIONS, attachLocalAgents, buildPrompt, writeImages } from "../bri
 import {
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
+  MAX_TOTAL_IMAGE_BYTES,
+  imageDimensions,
+  imageDimensionsOf,
   imagesNote,
   sanitizeImages,
   sniffImageType,
@@ -20,10 +23,27 @@ import { ImageRefused, fitWithin, normalizeImage, takeImages, toBase64 } from ".
 // ---- sample images (real file signatures, tiny) ----------------------------------------------
 
 const b64 = (bytes) => Buffer.from(bytes).toString("base64");
-const PNG = b64([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
-const JPEG = b64([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1]);
-const GIF = b64([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0]);
-const WEBP = b64([0x52, 0x49, 0x46, 0x46, 4, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20]);
+// Headers of real files (just the part that holds the dimensions, not whole images).
+const be32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+const be16 = (n) => [(n >> 8) & 255, n & 255];
+const le16 = (n) => [n & 255, (n >> 8) & 255];
+const le24 = (n) => [n & 255, (n >> 8) & 255, (n >> 16) & 255];
+const ascii = (text) => [...text].map((c) => c.charCodeAt(0));
+const pngBytes = (w, h) => [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...be32(13), ...ascii("IHDR"), ...be32(w), ...be32(h), 8, 6, 0, 0, 0, 0, 0, 0, 0];
+const gifBytes = (w, h) => [...ascii("GIF89a"), ...le16(w), ...le16(h), 0, 0, 0];
+const jpegBytes = (w, h, { appBytes = 0 } = {}) => [
+  0xff, 0xd8, 0xff, 0xe0, ...be16(16), ...ascii("JFIF\0"), 1, 1, 0, 0, 1, 0, 1, 0, 0,
+  ...(appBytes ? [0xff, 0xe1, ...be16(appBytes + 2), ...new Array(appBytes).fill(0)] : []),
+  0xff, 0xc0, ...be16(17), 8, ...be16(h), ...be16(w), 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1,
+];
+const riff = (...chunk) => [...ascii("RIFF"), ...le16(0), 0, 0, ...ascii("WEBP"), ...chunk];
+const webpX = (w, h) => riff(...ascii("VP8X"), 10, 0, 0, 0, 0, 0, 0, 0, ...le24(w - 1), ...le24(h - 1));
+const webpL = (w, h) => riff(...ascii("VP8L"), 5, 0, 0, 0, 0x2f, (w - 1) & 255, (((w - 1) >> 8) & 0x3f) | (((h - 1) & 3) << 6), ((h - 1) >> 2) & 255, ((h - 1) >> 10) & 0x0f);
+const webpLossy = (w, h) => riff(...ascii("VP8 "), 10, 0, 0, 0, 0x50, 0x01, 0, 0x9d, 0x01, 0x2a, ...le16(w), ...le16(h));
+const PNG = b64(pngBytes(64, 48));
+const JPEG = b64(jpegBytes(64, 48));
+const GIF = b64(gifBytes(64, 48));
+const WEBP = b64(webpX(64, 48));
 const png = { mimeType: "image/png", data: PNG };
 
 describe("sanitizeImages (shared)", () => {
@@ -57,6 +77,36 @@ describe("sanitizeImages (shared)", () => {
     const almost = Buffer.concat([Buffer.from(PNG, "base64"), Buffer.alloc(MAX_IMAGE_BYTES - 64)]).toString("base64");
     expect(sanitizeImages([{ mimeType: "image/png", data: almost }]).images).toHaveLength(1);
     expect(sanitizeImages(Array(4).fill({ mimeType: "image/png", data: almost })).error).toMatch(/too large/);
+  });
+
+  it("reads the dimensions from real PNG, GIF, WebP (VP8X, VP8L, VP8) and JPEG headers", () => {
+    const dims = (bytes) => imageDimensionsOf(Uint8Array.from(bytes));
+    expect(dims(pngBytes(1568, 784))).toEqual({ width: 1568, height: 784 });
+    expect(dims(pngBytes(70000, 3))).toEqual({ width: 70000, height: 3 });
+    expect(dims(gifBytes(300, 200))).toEqual({ width: 300, height: 200 });
+    expect(dims(webpX(4000, 3000))).toEqual({ width: 4000, height: 3000 });
+    expect(dims(webpL(1234, 5678))).toEqual({ width: 1234, height: 5678 });
+    expect(dims(webpL(16384, 16384))).toEqual({ width: 16384, height: 16384 });
+    expect(dims(webpLossy(640, 480))).toEqual({ width: 640, height: 480 });
+    expect(dims(jpegBytes(4032, 3024))).toEqual({ width: 4032, height: 3024 });
+    expect(dims(jpegBytes(800, 600, { appBytes: 40_000 }))).toEqual({ width: 800, height: 600 }); // after a big EXIF block
+    expect(imageDimensions(b64(pngBytes(10, 20)))).toEqual({ width: 10, height: 20 });
+  });
+
+  it("returns null rather than guessing when the header is not there", () => {
+    expect(imageDimensionsOf(Uint8Array.from(pngBytes(1, 1)).subarray(0, 20))).toBeNull();
+    expect(imageDimensionsOf(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0]))).toBeNull();
+    expect(imageDimensionsOf(Uint8Array.from(jpegBytes(5, 5).slice(0, 25)))).toBeNull();
+    expect(imageDimensionsOf(Uint8Array.from(ascii("hello world, this is text")))).toBeNull();
+    expect(imageDimensions("%%%")).toBeNull();
+  });
+
+  it("refuses images with too many pixels, whatever their file size", () => {
+    expect(sanitizeImages([{ mimeType: "image/png", data: b64(pngBytes(6000, 6000)) }]).images).toHaveLength(1); // 36 MP
+    expect(sanitizeImages([{ mimeType: "image/png", data: b64(pngBytes(7000, 6000)) }]).error).toMatch(/too many pixels \(7000x6000/);
+    expect(sanitizeImages([{ mimeType: "image/webp", data: b64(webpL(16384, 16384)) }]).error).toMatch(/too many pixels/);
+    expect(sanitizeImages([{ mimeType: "image/gif", data: b64(gifBytes(65535, 65535)) }]).error).toMatch(/too many pixels/);
+    expect(sanitizeImages([{ mimeType: "image/png", data: b64(pngBytes(0, 10)) }]).error).toMatch(/could not be read/);
   });
 
   it("recognizes the real type from the first bytes", () => {
@@ -132,17 +182,36 @@ describe("image normalization (panel)", () => {
     await expect(normalizeImage(file(Buffer.from(PNG, "base64"), "image/png", "h.png"), huge)).rejects.toThrow(/too large/);
   });
 
+  it("looks at the header before decoding and never decodes a huge image", async () => {
+    const c = codec();
+    await expect(normalizeImage(file(pngBytes(9000, 9000), "image/png", "big.png"), c)).rejects.toThrow(/big\.png: an image has too many pixels \(9000x9000/);
+    await expect(normalizeImage(file(webpL(16384, 16384), "image/webp", "w.webp"), c)).rejects.toThrow(/too many pixels/);
+    expect(c.decode).not.toHaveBeenCalled();
+    await expect(normalizeImage(file(pngBytes(0, 0), "image/png", "z.png"), c)).rejects.toThrow(/could not be read/);
+  });
+
+  it("applies the total quota of all attached images, not only the per-image one", async () => {
+    const almost = Buffer.concat([Buffer.from(pngBytes(100, 100)), Buffer.alloc(2.8 * 1024 * 1024)]);
+    const three = [file(almost, "image/png", "a.png"), file(almost, "image/png", "b.png"), file(almost, "image/png", "c.png")];
+    const result = await takeImages(three, [], codec());
+    expect(result.images).toHaveLength(2); // 5.6 MiB fit, the third would pass 8 MiB
+    expect(result.errors[0]).toMatch(/too large together \(the limit is 8 MB\)/);
+    const have = result.images;
+    expect((await takeImages([file(almost, "image/png", "d.png")], have, codec())).images).toHaveLength(0);
+    expect(have.reduce((s, i) => s + Buffer.from(i.data, "base64").length, 0)).toBeLessThanOrEqual(MAX_TOTAL_IMAGE_BYTES);
+  });
+
   it("refuses a file whose bytes are not the image it says", async () => {
     await expect(normalizeImage(file([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], "image/png", "f.png"), codec())).rejects.toThrow(/could not be read/);
   });
 
   it("takes what it can, stops at the cap and reports each kind of refusal once", async () => {
     const good = () => file(Buffer.from(PNG, "base64"), "image/png");
-    const result = await takeImages([good(), file([1], "text/plain", "a.txt"), file([1], "text/plain", "b.txt"), good(), good(), good()], 1, codec());
+    const result = await takeImages([good(), file([1], "text/plain", "a.txt"), file([1], "text/plain", "b.txt"), good(), good(), good()], [png], codec());
     expect(result.images).toHaveLength(3);
     expect(result.errors).toHaveLength(3); // two different file names, then the cap
     expect(result.errors.at(-1)).toMatch(/at most 4/);
-    expect((await takeImages([good()], MAX_IMAGES, codec())).images).toEqual([]);
+    expect((await takeImages([good()], Array(MAX_IMAGES).fill(png), codec())).images).toEqual([]);
   });
 });
 

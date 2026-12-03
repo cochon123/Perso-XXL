@@ -89,8 +89,12 @@ function start() {
     }
     // Show/hide, and what the panel page asked for through the background (picker, close, ready).
     if (message?.type?.startsWith("pxxl:")) {
-      domReady.then(() => panel.handle(message));
-      sendResponse({ ok: true });
+      // Answer after handling: the panel waits for changes to the picked elements to have been applied.
+      domReady.then(() => {
+        panel.handle(message);
+        sendResponse({ ok: true });
+      });
+      return true;
     }
     return false;
   });

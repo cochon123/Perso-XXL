@@ -20,8 +20,28 @@ describe("panel relay (background)", () => {
       expect(relay.handle({ type, id: 2 }, panelSender)).toBe(true);
     }
     expect(tabs.sendMessage).toHaveBeenCalledWith(7, { type: RPC.PICKER_REMOVE, id: 4 }, { frameId: 0 });
+    relay.handle({ type: RPC.PICKER_CLEAR, ids: [1, 2], evil: 1 }, panelSender);
+    expect(tabs.sendMessage).toHaveBeenLastCalledWith(7, { type: RPC.PICKER_CLEAR, ids: [1, 2] }, { frameId: 0 });
+    relay.handle({ type: RPC.PICKER_CLEAR, ids: [1, "x"] }, panelSender);
+    expect(tabs.sendMessage).toHaveBeenLastCalledWith(7, { type: RPC.PICKER_CLEAR }, { frameId: 0 });
     relay.handle({ type: RPC.PICKER_REMOVE, id: "<script>" }, panelSender);
     expect(tabs.sendMessage).toHaveBeenLastCalledWith(7, { type: RPC.PICKER_REMOVE }, { frameId: 0 });
+  });
+
+  it("answers the panel only once the content script has handled the request", async () => {
+    const respond = vi.fn();
+    let release;
+    const tabs = { sendMessage: vi.fn(() => new Promise((resolve) => (release = resolve))) };
+    const relay = createPanelRelay({ tabs, panelUrl: PANEL_URL });
+    relay.handle({ type: RPC.PICKER_REMOVE, id: 1 }, panelSender, respond);
+    await Promise.resolve();
+    expect(respond).not.toHaveBeenCalled();
+    release({ ok: true });
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledWith({ ok: true }));
+    const failing = createPanelRelay({ tabs: { sendMessage: vi.fn(async () => Promise.reject(new Error("no tab"))) }, panelUrl: PANEL_URL });
+    const respondFail = vi.fn();
+    failing.handle({ type: RPC.PICKER_REMOVE, id: 1 }, panelSender, respondFail);
+    await vi.waitFor(() => expect(respondFail).toHaveBeenCalledWith({ ok: false }));
   });
 
   it("ignores everything that is not the panel page inside a tab", () => {
@@ -93,7 +113,7 @@ describe("panel host (content script)", () => {
     sent = [];
     runtime = { getURL: (path) => `about:blank#${path}`, sendMessage: vi.fn(async (m) => void sent.push(m)) };
     document.body.innerHTML = `<p id="a">Hello</p><p id="b">World</p>`;
-    host = createPanelHost({ runtime, overlayMode: "open" });
+    host = createPanelHost({ runtime, overlayMode: "open", isTrusted: () => true }); // happy-dom events are never trusted
   });
 
   afterEach(() => {
@@ -159,6 +179,21 @@ describe("panel host (content script)", () => {
     expect(state().chips).toEqual([]);
     expect(host.pickedElements()).toEqual([]);
     expect(marksRoot()).toBeUndefined(); // overlay gone with its last node
+  });
+
+  it("does not let a page script fake a pick, a Shift+click, Enter or Escape (real events only)", () => {
+    const real = createPanelHost({ runtime, overlayMode: "open" }); // default trust check
+    real.handle({ type: RPC.TOGGLE_PANEL });
+    real.handle({ type: RPC.PICKER_START });
+    click("a");
+    click("b", { shiftKey: true });
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(real.pickedElements()).toEqual([]);
+    expect(state().picking).toBe(true); // still picking: nothing ended it
+    expect(state().chips).toEqual([]);
+    real.handle({ type: RPC.PANEL_CLOSE });
+    document.querySelectorAll("pxxl-ui").forEach((n) => n.remove());
   });
 
   it("numbers marks in chip order, toggles with shift+click and renumbers after a removal", () => {
@@ -227,6 +262,30 @@ describe("panel host (content script)", () => {
     host.handle({ type: RPC.PICKER_CLEAR });
     expect(state().chips).toEqual([]);
     expect(marksRoot()).toBeUndefined();
+  });
+
+  it("clears only the elements named, and everything when none are named", () => {
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("a", { shiftKey: true });
+    click("b", { shiftKey: true });
+    host.handle({ type: RPC.PICKER_DONE });
+    host.handle({ type: RPC.PICKER_CLEAR, ids: [1] });
+    expect(state().chips.map((c) => c.id)).toEqual([2]);
+    host.handle({ type: RPC.PICKER_CLEAR });
+    expect(state().chips).toEqual([]);
+  });
+
+  it("puts the marks back when the page removes the overlay while picks remain", () => {
+    vi.useFakeTimers();
+    host.handle({ type: RPC.TOGGLE_PANEL });
+    host.handle({ type: RPC.PICKER_START });
+    click("a");
+    document.querySelector("pxxl-overlay").remove();
+    expect(document.querySelector("pxxl-overlay")).toBeNull();
+    vi.advanceTimersByTime(500);
+    expect(document.querySelector("pxxl-overlay")).not.toBeNull();
+    expect(badges()).toEqual(["1"]);
   });
 
   it("hides the marks with the panel and brings them back", () => {
