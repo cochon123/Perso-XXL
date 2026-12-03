@@ -4,7 +4,7 @@ A fully static site: `index.html`, `styles.css`, `main.js`, the logo and the pic
 No build step, no API keys, no analytics. The only network requests are one Google Fonts stylesheet
 (Bricolage Grotesque and Chewy) and, if present, the product video from `media/`. No JavaScript libraries.
 
-The demos (before/after, terminal, undo list) are scripted and use the bundled pictures. They never call a model.
+The demos (before/after, terminal, undo list) are scripted. The before/after pictures are real screenshots of the extension modifying the repo fixture `tests/e2e/fixture.html`, taken in a throwaway Chromium profile. They never call a model.
 
 - Preview: `python3 -m http.server -d site 8000`, then open http://localhost:8000
 - Deploy: copy the `site/` folder to any static host.

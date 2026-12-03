@@ -97,8 +97,7 @@
     var pick = function (btn) {
       chips.forEach(function (b) { b.setAttribute('aria-checked', String(b === btn)); b.tabIndex = b === btn ? 0 : -1; });
       after.src = btn.dataset.img;
-      after.width = +btn.dataset.w; after.height = +btn.dataset.h;
-      after.alt = 'The same page restyled: ' + btn.dataset.say.replace(/^Give YouTube /, '').replace(/^Make YouTube /, '') + '.';
+      after.alt = 'The same page, ' + btn.dataset.name + '.';
       say(btn.dataset.say);
       sweep();
     };
