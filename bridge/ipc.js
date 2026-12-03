@@ -6,17 +6,15 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, u
 import { connect, createServer } from "node:net";
 import { posix, win32 } from "node:path";
 import { createInterface } from "node:readline";
-import { defaultContext, endpointFor, runDir } from "./paths.js";
+import { defaultContext, endpointFor, pipeName, runDir, tokenFile } from "./paths.js";
+import { checkPrivateDir, ipcProof, isNonce, nonce, readOrCreateToken, tokensMatch } from "./token.js";
 
 /** Creates the run dir (0700) and checks nobody else owns or can write to it. Throws when it is not private. */
 export function ensureRunDir(ctx = defaultContext()) {
   const dir = runDir(ctx);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (ctx.platform === "win32") return dir; // %LOCALAPPDATA% is already private to the user
-  const info = lstatSync(dir);
-  if (!info.isDirectory()) throw new Error(`${dir} is not a directory`);
-  if (ctx.uid !== null && info.uid !== ctx.uid) throw new Error(`${dir} belongs to another user`);
-  if (info.mode & 0o077) chmodSync(dir, 0o700);
+  checkPrivateDir(dir, ctx.uid, { privateLeaf: true });
   return dir;
 }
 
@@ -59,11 +57,16 @@ export async function listenHost(installId, pid, onConnection, ctx = defaultCont
     });
   });
   let identity = null;
-  if (ctx.platform === "win32") {
-    writeFileSync(endpoint.file, JSON.stringify({ installId, pid, pipe: endpoint.path }), { mode: 0o600 });
-  } else {
-    chmodSync(endpoint.file, 0o600);
-    identity = statSync(endpoint.file).ino;
+  try {
+    if (ctx.platform === "win32") {
+      writeFileSync(endpoint.file, JSON.stringify({ installId, pid, pipe: endpoint.path }), { mode: 0o600 });
+    } else {
+      chmodSync(endpoint.file, 0o600);
+      identity = statSync(endpoint.file).ino;
+    }
+  } catch (error) {
+    server.close();
+    throw error;
   }
   return {
     server,
@@ -83,9 +86,11 @@ export function listEndpoints(ctx = defaultContext()) {
   const dir = runDir(ctx);
   let names;
   try {
+    if (ctx.platform !== "win32") checkPrivateDir(dir, ctx.uid, { privateLeaf: true });
     names = readdirSync(dir);
-  } catch {
-    return [];
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
   }
   const found = [];
   for (const name of names) {
@@ -97,10 +102,16 @@ export function listEndpoints(ctx = defaultContext()) {
       if (kind !== "json") continue;
       try {
         const info = JSON.parse(readFileSync(file, "utf8"));
-        if (typeof info.pipe === "string" && info.pipe.startsWith("\\\\.\\pipe\\")) found.push({ installId, pid: Number(pid), path: info.pipe, file });
+        if (info.pipe === pipeName(installId, Number(pid), ctx)) found.push({ installId, pid: Number(pid), path: info.pipe, file });
       } catch {}
     } else if (kind === "sock") {
-      found.push({ installId, pid: Number(pid), path: file, file });
+      try {
+        const info = lstatSync(file);
+        if (!info.isSocket() || (ctx.uid != null && info.uid !== ctx.uid)) continue;
+        found.push({ installId, pid: Number(pid), path: file, file });
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
     }
   }
   return found;
@@ -116,6 +127,8 @@ export const isStaleError = (err) => err?.code === "ECONNREFUSED" || err?.code =
 export function connectToHost(endpoint, { token, role = "mcp", lockTabId = null, timeoutMs = 3000, onMessage = () => {}, onClose = () => {} }) {
   return new Promise((resolve, reject) => {
     const socket = connect(endpoint.path);
+    const clientNonce = nonce();
+    let proved = false;
     let welcomed = false;
     let failed = false;
     const fail = (err) => {
@@ -135,12 +148,20 @@ export function connectToHost(endpoint, { token, role = "mcp", lockTabId = null,
     socket.once("connect", () => {
       onJsonLines(socket, (message) => {
         if (welcomed) return onMessage(message);
-        if (message.type !== "welcome") return fail(new Error(message.message ?? "the browser helper refused the connection"));
+        if (!proved && message.type === "challenge") {
+          const hostNonce = message.nonce;
+          if (!isNonce(hostNonce) || !tokensMatch(message.proof, ipcProof(token, "host", clientNonce, hostNonce, role, lockTabId))) {
+            return fail(new Error("Unauthorized: the browser helper could not authenticate."));
+          }
+          proved = true;
+          return sendJson(socket, { type: "auth", proof: ipcProof(token, "client", clientNonce, hostNonce, role, lockTabId) });
+        }
+        if (!proved || message.type !== "welcome" || message.installId !== endpoint.installId || message.pid !== endpoint.pid) return fail(new Error(message.message ?? "the browser helper refused the connection"));
         welcomed = true;
         clearTimeout(timer);
         resolve({ socket, welcome: message });
       });
-      sendJson(socket, { type: "auth", token, role, ...(lockTabId !== null && { lockTabId }) });
+      sendJson(socket, { type: "challenge", nonce: clientNonce, role, lockTabId });
     });
   });
 }
@@ -150,4 +171,45 @@ export function removeEndpoint(endpoint) {
   try {
     unlinkSync(endpoint.file);
   } catch {}
+}
+
+/** Authenticates to all announced hosts and asks them to close their ports and connected agents. */
+export async function stopHosts(ctx = defaultContext()) {
+  const endpoints = listEndpoints(ctx);
+  if (!endpoints.length) return [];
+  const token = readOrCreateToken(tokenFile(ctx), { create: false });
+  const errors = await Promise.all(endpoints.map(async (endpoint) => {
+    let socket;
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("shutdown timed out")), 3500);
+        const finish = (error) => {
+          clearTimeout(timer);
+          if (error) reject(error);
+          else resolve();
+        };
+        connectToHost(endpoint, {
+          token,
+          role: "uninstall",
+          onMessage: (message) => {
+            if (message.type === "stopped") finish();
+          },
+          onClose: () => finish(new Error("connection closed before shutdown was confirmed")),
+        }).then((connection) => {
+          socket = connection.socket;
+          sendJson(socket, { type: "shutdown" });
+        }, finish);
+      });
+      return null;
+    } catch (error) {
+      if (error.stale) {
+        removeEndpoint(endpoint);
+        return null;
+      }
+      return `Could not stop helper ${endpoint.pid}: ${error.message}`;
+    } finally {
+      socket?.destroy();
+    }
+  }));
+  return errors.filter(Boolean);
 }

@@ -2,14 +2,16 @@
 // stdio to the extension and serves local IPC clients (MCP servers) that want to use that browser.
 // See docs/ARCHITECTURE.md ("Processes").
 
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { FrameDecoder, FrameTooLargeError, encodeFrame } from "./framing.js";
 import { listenHost, onJsonLines, sendJson } from "./ipc.js";
 import { INSTALL_ID_PATTERN, defaultContext } from "./paths.js";
-import { tokensMatch } from "./token.js";
+import { ipcProof, isNonce, nonce, tokensMatch } from "./token.js";
 import { BRIDGE_VERSION } from "./version.js";
 import {
   AUTH_TIMEOUT_MS,
+  BRIDGE_FEATURES,
   CALL_TIMEOUT_MS,
   CHROME_EXTENSION_IDS,
   FIREFOX_EXTENSION_ID,
@@ -78,9 +80,9 @@ export class NativeHost extends EventEmitter {
   // ------------------------------------------------------------------ extension side
 
   async #fromExtension(message) {
-    if (!message || typeof message !== "object") return;
+    if (this.closed || !message || typeof message !== "object") return;
     if (message.type === MSG.HELLO) return this.#hello(message);
-    if (!this.ext) return; // nothing is honored before the hello
+    if (!this.ext || !this.listener) return;
     switch (message.type) {
       case MSG.AGENTS:
         return this.#sendExt({ type: MSG.AGENTS, agents: this.detectAgents() });
@@ -116,6 +118,7 @@ export class NativeHost extends EventEmitter {
     }
     this.ext = {
       installId: message.installId,
+      instanceId: randomUUID(),
       browser: typeof message.browser === "string" ? message.browser : "unknown",
       extensionVersion: typeof message.extensionVersion === "string" ? message.extensionVersion : "",
     };
@@ -128,7 +131,7 @@ export class NativeHost extends EventEmitter {
       return;
     }
     if (this.closed) return this.listener.close();
-    this.#sendExt({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: BRIDGE_VERSION, agents: this.detectAgents() });
+    this.#sendExt({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: BRIDGE_VERSION, features: BRIDGE_FEATURES, agents: this.detectAgents() });
     this.log(`extension connected (${this.ext.browser} ${this.ext.extensionVersion}, install ${this.ext.installId})`);
   }
 
@@ -155,18 +158,21 @@ export class NativeHost extends EventEmitter {
   /** Lets local agents report events (agent_event) back to the extension; over-long text is truncated. */
   sendTo(_ext, message) {
     return this.#sendExt(message, (err) => {
-      const text = message.event?.text;
+      const field = message.event?.kind === "error" ? "message" : "text";
+      const text = message.event?.[field];
       if (typeof text !== "string") return null;
       // Characters are at most 4 bytes in UTF-8: shrink in proportion to the overshoot, with a margin.
       const keep = Math.max(1000, Math.floor(text.length * (MAX_TO_EXTENSION_BYTES / err.size) * 0.8) - TRUNCATED_NOTE.length);
-      return { ...message, event: { ...message.event, text: text.slice(0, keep) + TRUNCATED_NOTE } };
+      return { ...message, event: { ...message.event, [field]: text.slice(0, keep) + TRUNCATED_NOTE } };
     });
   }
 
   // ------------------------------------------------------------------ IPC clients
 
   #onClient(socket) {
-    const client = { socket, authenticated: false, role: "mcp", lockTabId: null };
+    if (this.clients.size >= 64) return socket.destroy();
+    const client = { socket, authenticated: false, role: "mcp", lockTabId: null, expected: null };
+    this.clients.add(client);
     const timer = setTimeout(() => socket.destroy(), this.authTimeoutMs);
     timer.unref();
     socket.on("error", () => {});
@@ -181,22 +187,39 @@ export class NativeHost extends EventEmitter {
     });
     onJsonLines(socket, (message) => {
       if (!client.authenticated) return this.#authenticate(client, message, timer);
-      if (message.type === MSG.CALL) this.#clientCall(client, message);
+      if (message.type === MSG.CALL && client.role === "mcp") this.#clientCall(client, message);
+      if (message.type === "shutdown" && client.role === "uninstall") {
+        this.listener?.close();
+        this.listener = null;
+        socket.end(JSON.stringify({ type: "stopped" }) + "\n", () => this.close());
+        for (const other of this.clients) if (other !== client) other.socket.destroy();
+      }
     });
   }
 
   #authenticate(client, message, timer) {
-    if (message.type !== MSG.AUTH || !tokensMatch(message.token, this.token)) {
-      this.log("rejected a local client with a missing or wrong token");
-      sendJson(client.socket, { type: MSG.ERROR, message: "Unauthorized." });
-      client.socket.destroy();
+    if (!client.expected && message.type === "challenge" && isNonce(message.nonce) &&
+        (message.role === "mcp" || message.role === "uninstall") &&
+        (message.lockTabId === null || Number.isInteger(message.lockTabId))) {
+      const hostNonce = nonce();
+      client.role = message.role;
+      client.lockTabId = message.lockTabId;
+      client.expected = ipcProof(this.token, "client", message.nonce, hostNonce, client.role, client.lockTabId);
+      sendJson(client.socket, {
+        type: "challenge",
+        nonce: hostNonce,
+        proof: ipcProof(this.token, "host", message.nonce, hostNonce, client.role, client.lockTabId),
+      });
+      return;
+    }
+    if (message.type !== MSG.AUTH || !tokensMatch(message.proof, client.expected)) {
+      this.log("rejected a local client with an invalid proof");
+      client.socket.end(JSON.stringify({ type: MSG.ERROR, message: "Unauthorized." }) + "\n");
       return;
     }
     clearTimeout(timer);
     client.authenticated = true;
-    client.role = typeof message.role === "string" ? message.role : "mcp";
-    client.lockTabId = Number.isInteger(message.lockTabId) ? message.lockTabId : null;
-    this.clients.add(client);
+    client.expected = null;
     sendJson(client.socket, {
       type: MSG.WELCOME,
       protocol: PROTOCOL_VERSION,

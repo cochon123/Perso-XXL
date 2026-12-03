@@ -26,7 +26,7 @@ export const CALL_TIMEOUT_MS = 60_000;
 export const AUTH_TIMEOUT_MS = 5_000;
 
 export const MSG = Object.freeze({
-  /** ext -> host `{protocol, installId, browser, extensionVersion}`; host -> ext `{protocol, hostVersion, agents}`. */
+  /** ext -> host `{protocol, installId, browser, extensionVersion}`; host -> ext `{protocol, hostVersion, agents, features}`. */
   HELLO: "hello",
   /** ext -> host: please send the agents list again. host -> ext: `{agents}`. */
   AGENTS: "agents",
@@ -35,10 +35,17 @@ export const MSG = Object.freeze({
   AGENT_RUN: "agent_run",
   AGENT_EVENT: "agent_event",
   AGENT_CANCEL: "agent_cancel",
-  /** IPC only. client -> host `{token, role, lockTabId?}`; host -> client `{installId, browser, ...}`. */
+  /** IPC only. The client authenticates with a proof over the two challenge nonces. */
   AUTH: "auth",
   WELCOME: "welcome",
   ERROR: "error",
 });
+
+/**
+ * Optional abilities a bridge announces in its hello (`features`). A bridge from before a feature existed does not
+ * list it, so the extension never sends it something it would silently drop.
+ */
+export const FEATURES = Object.freeze({ IMAGES: "images" });
+export const BRIDGE_FEATURES = Object.freeze([FEATURES.IMAGES]);
 
 export const LOCAL_AGENTS = ["claude", "codex"];

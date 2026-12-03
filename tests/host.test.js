@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync, statSync, writeFileSync, existsSync, readdirSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, statSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { FrameDecoder, encodeFrame } from "../bridge/framing.js";
 import { NativeHost, isTrustedCaller } from "../bridge/host.js";
-import { connectToHost, listEndpoints } from "../bridge/ipc.js";
+import { connectToHost, listEndpoints, stopHosts } from "../bridge/ipc.js";
 import { BrowserRouter } from "../bridge/router.js";
 import { defaultContext } from "../bridge/paths.js";
 import { readOrCreateToken } from "../bridge/token.js";
@@ -100,11 +100,18 @@ describe("token", () => {
     expect(readdirSync(join(dir, "sub"))).toEqual(["token"]);
   });
 
-  it("replaces a malformed token file", () => {
+  it("refuses malformed, readable and symlinked tokens", () => {
     const dir = tempDir();
     const file = join(dir, "token");
-    writeFileSync(file, "garbage");
-    expect(readOrCreateToken(file)).toMatch(/^[0-9a-f]{64}$/);
+    writeFileSync(file, "garbage", { mode: 0o600 });
+    expect(() => readOrCreateToken(file)).toThrow(/Invalid Perso XXL token/);
+    writeFileSync(file, "a".repeat(64));
+    chmodSync(file, 0o644);
+    expect(() => readOrCreateToken(file)).toThrow(/Unsafe Perso XXL token/);
+    chmodSync(file, 0o600);
+    const link = join(dir, "link");
+    symlinkSync(file, link);
+    expect(() => readOrCreateToken(link)).toThrow();
   });
 });
 
@@ -324,8 +331,7 @@ describe("browser router (the MCP server's side)", () => {
     await new Promise((resolve) => dead.listen(stale, resolve));
     dead.close();
     await until(() => !dead.listening);
-    if (!existsSync(stale)) writeFileSync(stale, "");
-    expect(listEndpoints(user.ctx)).toHaveLength(2);
+    expect(listEndpoints(user.ctx)).toHaveLength(existsSync(stale) ? 2 : 1);
     const router = newRouter(user);
     expect(await router.call("list_tabs", {})).toEqual(ok("live"));
     await until(() => !existsSync(stale));
@@ -351,33 +357,34 @@ describe("browser router (the MCP server's side)", () => {
     await expect(missing.call("t", {})).rejects.toThrow(/no longer connected/);
   });
 
-  it("waits for its pinned browser to come back, then falls back only after the whole wait", async () => {
+  it("refuses to send an old session's call to another host after disconnect", async () => {
     const user = newUser();
     const a = await startHost(user, { installId: INSTALL_A, pid: 1001, onCall: () => ok("A") });
-    const router = newRouter(user, { extensionWaitMs: 400 });
+    const router = newRouter(user);
     expect(await router.call("t", {})).toEqual(ok("A"));
     await startHost(user, { installId: INSTALL_B, pid: 1002, onCall: () => ok("B") });
     a.host.close();
     await until(() => ![...router.hosts.values()].some((h) => h.installId === INSTALL_A));
-    const started = Date.now();
-    expect(await router.call("t", {})).toEqual(ok("B"));
-    expect(Date.now() - started).toBeGreaterThanOrEqual(300);
-    expect(router.pinInstallId).toBe(INSTALL_B);
+    await startHost(user, { installId: INSTALL_A, pid: 1003, onCall: () => ok("replacement") });
+    await expect(router.call("read_page", { tabId: 1 })).rejects.toThrow(/Start a new agent session/);
   });
 
-  it("returns to its pinned browser if it reconnects within the wait", async () => {
+  it("rejects copied profile IDs unless the exact host instance is named", async () => {
     const user = newUser();
-    const a = await startHost(user, { installId: INSTALL_A, pid: 1001, onCall: () => ok("A1") });
-    await startHost(user, { installId: INSTALL_B, pid: 1002, onCall: () => ok("B") });
-    const router = newRouter(user, { extensionWaitMs: 3000 });
-    expect(await router.call("t", {})).toEqual(ok(router.pinInstallId === INSTALL_A ? "A1" : "B"));
-    router.pinInstallId = INSTALL_A;
-    a.host.close();
-    await until(() => ![...router.hosts.values()].some((h) => h.installId === INSTALL_A));
-    const pending = router.call("t", {});
-    await new Promise((r) => setTimeout(r, 200));
-    await startHost(user, { installId: INSTALL_A, pid: 1003, onCall: () => ok("A2") });
-    expect(await pending).toEqual(ok("A2"));
+    await startHost(user, { pid: 1001, onCall: () => ok("A") });
+    const copy = await startHost(user, { pid: 1002, onCall: () => ok("copy") });
+    await expect(newRouter(user, { pinInstallId: INSTALL_A }).call("t", {})).rejects.toThrow(/More than one browser profile/);
+    expect(await newRouter(user, { pinInstallId: INSTALL_A, pinInstanceId: copy.host.ext.instanceId }).call("t", {})).toEqual(ok("copy"));
+  });
+
+  it("stops an active host and its existing MCP connections during uninstall", async () => {
+    const user = newUser();
+    const { host } = await startHost(user, { onCall: () => ok("A") });
+    const router = newRouter(user);
+    expect(await router.call("t", {})).toEqual(ok("A"));
+    expect(await stopHosts(user.ctx)).toEqual([]);
+    await until(() => host.closed && router.hosts.size === 0);
+    await expect(router.call("t", {})).rejects.toThrow(/no longer connected/);
   });
 
   it("announces its tab lock so the host passes it on", async () => {

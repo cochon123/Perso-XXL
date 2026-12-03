@@ -72,7 +72,8 @@ export function browserTargets(ctx) {
   const base = ctx.platform === "win32" ? ctx.env.LOCALAPPDATA || win32.join(ctx.home, "AppData", "Local") : ctx.home;
   const targets = [];
   for (const b of CHROME_FAMILY[ctx.platform] ?? []) {
-    const data = join(base, b.data);
+    const configHome = ctx.env.CHROME_CONFIG_HOME || ctx.env.XDG_CONFIG_HOME || join(ctx.home, ".config");
+    const data = ctx.platform === "linux" ? join(configHome, b.data.slice(".config/".length)) : join(base, b.data);
     targets.push({
       id: b.id,
       label: b.label,
@@ -84,6 +85,11 @@ export function browserTargets(ctx) {
       bins: b.bins ?? [],
       apps: b.apps ?? [],
     });
+  }
+  if (ctx.platform !== "win32" && ctx.env.PERSO_XXL_CHROME_USER_DATA_DIR) {
+    const data = ctx.env.PERSO_XXL_CHROME_USER_DATA_DIR;
+    if (!posix.isAbsolute(data)) throw new Error("PERSO_XXL_CHROME_USER_DATA_DIR must be an absolute path.");
+    targets.push({ id: "custom-chrome", label: "Custom Chromium profile", family: "chrome", dir: join(data, "NativeMessagingHosts"), detect: [data], bins: [], explicit: true });
   }
   for (const b of FIREFOX_FAMILY[ctx.platform] ?? []) {
     const roaming = ctx.env.APPDATA || win32.join(ctx.home, "AppData", "Roaming");

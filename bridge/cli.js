@@ -80,6 +80,7 @@ async function host(args) {
 async function mcp(args) {
   const log = (line) => console.error(`[perso-xxl] ${line}`);
   const pinInstallId = flagValue(args, "--browser") ?? null;
+  const pinInstanceId = flagValue(args, "--instance") ?? null;
   const lockTab = flagValue(args, "--lock-tab");
   const lockTabId = lockTab === undefined ? null : Number(lockTab);
   if (lockTabId !== null && !Number.isInteger(lockTabId)) {
@@ -87,7 +88,7 @@ async function mcp(args) {
     process.exitCode = 2;
     return;
   }
-  const router = new BrowserRouter({ pinInstallId, lockTabId, extensionWaitMs: extensionWaitFromEnv(), log });
+  const router = new BrowserRouter({ pinInstallId, pinInstanceId, lockTabId, extensionWaitMs: extensionWaitFromEnv(), log });
   const stop = () => {
     router.close();
     process.exit(0);
@@ -146,7 +147,12 @@ async function setup(args) {
 }
 
 async function uninstall() {
-  runUninstall({ say: (line) => console.log(line) });
+  const { errors } = await runUninstall({ say: (line) => console.log(line) });
+  if (errors.length) {
+    for (const error of errors) console.error(error);
+    process.exitCode = 1;
+    return;
+  }
   console.log("Perso XXL helper removed. You can remove the browser extension from its extensions page.");
 }
 

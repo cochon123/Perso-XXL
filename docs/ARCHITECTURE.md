@@ -19,7 +19,7 @@ There are two ways to drive it, and both use the **same tool surface**:
  Claude Code / Codex / …     helper (node, no network)                      Browser
  ┌───────────────┐ MCP    ┌──────────┐ socket  ┌──────────┐ native msg  ┌─────────────────────────────┐
  │ agent         │ ─────▶ │ mcp      │ ──────▶ │ host     │ ◀─────────▶ │ extension background        │
- └───────────────┘ stdio  └──────────┘  +token └──────────┘ stdio       │  ├ tool dispatcher          │
+ └───────────────┘ stdio  └──────────┘   auth  └──────────┘ stdio       │  ├ tool dispatcher          │
                                                                           │  ├ storage (modifications)  │
                                                                           │  ├ BYOK agent loop          │
                                                                           │  ├ screenshots              │
@@ -129,16 +129,50 @@ live in the page's DOM tree at all, not even in a closed shadow root.
   open/close (Alt+Shift+P, toolbar button, Escape or close inside the panel) and drag. It also keeps the
   element picker (it must run in the page) and the list of picked elements.
 - **Messages** (`common/messages.js`). Never `window.postMessage`: pages can post messages too.
-  - panel → content script: `PANEL_READY`, `PANEL_CLOSE`, `PICKER_START`, `PICKER_REMOVE`. Content scripts cannot
+  - panel → content script: `PANEL_READY`, `PANEL_CLOSE`, `PICKER_START`, `PICKER_DONE`, `PICKER_CANCEL`, `PICKER_REMOVE {id}`,
+    `PICKER_HIGHLIGHT {id?}`, `PICKER_REVEAL {id}`, `PICKER_CLEAR {ids?}`. Content scripts cannot
     receive `runtime.sendMessage`, so these go to the background (`background/panel-relay.js`), which accepts them
     only from the panel page inside a tab frame (`sender.tab`, `frameId > 0`, `sender.url` = panel page) and forwards
-    them to frame 0 of that same tab with `tabs.sendMessage`.
-  - content script → panel: `PAGE_STATE {open, url, chips}` via `runtime.sendMessage`, which reaches every extension
-    page; the panel ignores it unless `sender.tab.id` is its own tab, `sender.frameId` is 0 and `sender.id` is this
-    extension. Sent when the panel opens/closes, on URL changes, when picks change, and in reply to `PANEL_READY`.
-- **Picker flow.** Pick button → `PICKER_START` → the content script hides the frame and starts the picker → each
-  pick becomes `{id, label}` in `PAGE_STATE.chips` → the panel renders chips; `get_user_selection` reads the real
-  elements held by the content script; removing a chip sends `PICKER_REMOVE {id}`.
+    them to frame 0 of that same tab with `tabs.sendMessage`, and answers the panel (`{ok}`) only once the
+    content script has handled the request, so the panel can wait for a change of the selection to have happened.
+  - content script → panel: `PAGE_STATE {open, url, picking, chips}`. The content script sends it with `runtime.sendMessage`;
+    Firefox does not deliver that to an extension frame embedded in a web page, so the background (`panel-relay.js`
+    `handleState`) accepts it only from the top frame's content script (not from the panel, not from a page frame),
+    keeps just the known fields and re-sends it with `tabs.sendMessage(tabId, {…, tabId})`, which reaches the panel in
+    both browsers. The panel ignores anything with a `sender.tab`, from another extension, or whose `tabId` is not its own.
+    Sent when the panel opens/closes, on URL changes, when picking starts/ends or the picks change, and in reply to `PANEL_READY`.
+- **Picker flow.** Pick button → `PICKER_START` → the content script shrinks the frame to a 72px strip (the panel then shows
+  the pressed pick button and the hint "Click an element on the page · Shift+click for several · Esc to cancel", with
+  Done/Cancel) and starts the picker. A plain click picks and ends; Shift+click picks (again on a picked element: unpicks)
+  and keeps going; Enter/Done keeps the round's picks and ends; Esc/Cancel ends and takes back that round's picks.
+  The picker only reacts to events with `isTrusted` true: a page script cannot fabricate picks, Shift+clicks, Enter
+  or Escape. Each pick becomes `{id, label}` in `PAGE_STATE.chips`; the panel renders numbered chips ("Attached to your next
+  message"). `get_user_selection` reads the real elements held by the content script. Pointing at a chip sends
+  `PICKER_HIGHLIGHT`, clicking it `PICKER_REVEAL` (scroll into view), × sends `PICKER_REMOVE {id}`.
+  A run is bound to the selection it was sent with: Send first waits for pending attachments and for the page to have
+  acknowledged earlier chip removals, then records the chip ids. When the run ends with an answer the panel sends
+  `PICKER_CLEAR {ids}` for exactly those ids (not earlier: the agent may call `get_user_selection` during the run) and
+  keeps Send locked until that is acknowledged, so a follow-up cannot reuse them. An error or Stop keeps the picks.
+- **Page overlay** (`content/overlay.js`, `marks.js`, `picker.js`). Everything Perso XXL draws on the page (hover box and
+  label, the outline and numbered badge of each picked element) lives in one `<pxxl-overlay data-pxxl-ui>` host with a
+  closed shadow root, so page selectors, `read_page`, `find_elements` and modification rules cannot see or match it; the
+  host's inline `!important` styles keep page or modification CSS from hiding it. Styles are an adopted constructable
+  stylesheet (never a `<style>`) and positions are set through `el.style`, which strict CSPs allow. Marks follow
+  scroll/resize (and a 400 ms layout watch) and are dropped when their element leaves the DOM.
+- **Images in the composer** (`panel/images.js`, `shared/images.js`). Pasted (clipboard) or dropped image files are
+  accepted as png/jpeg/webp/gif only, decoded and, when larger than 1568px on the long side or 3 MB, re-encoded through a
+  canvas (a GIF that already fits stays untouched, otherwise it becomes a PNG), at most 4 per message, 8 MB in total.
+  Before decoding, the header (PNG IHDR, GIF screen, WebP VP8/VP8L/VP8X, JPEG SOF; `imageDimensionsOf` in
+  `shared/images.js`, no other container validation) gives the pixel count, and images over 40 megapixels are refused
+  there, in the background and in the bridge. Batches of pasted/dropped files are processed one at a time. Others are refused with an inline message.
+  Send waits for batches still being processed; the draft (text, images, picked elements) is cleared only when the
+  background answers `{kind:"accepted"}`, which the runner emits once configuration, consent, a capable bridge and the
+  image check have passed. Any refusal before that leaves the draft untouched.
+  The panel posts `{type:"run", text, images:[{mimeType, data(base64)}]}` on the agent port; the background validates
+  again (`sanitizeImages`: mime allowlist, base64, magic bytes must match the type, 3 MB each / 8 MB total).
+  BYOK: images become `image_url` data-URL parts of the user message, labelled as the user's own (screenshots are labelled
+  untrusted page content); history keeps only a note like `[2 images]`; a 4xx whose body mentions images shows "This
+  model can't read images…". Local: see `agent_run` below.
 - **Hostile pages.** The iframe is in a shadow tree, so it is not in `window.frames` and the page has no handle on it;
   as defence in depth, a second `load` event on the iframe (something navigated it) makes the content script discard
   and rebuild it. If the panel page never reports `PANEL_READY` within 5 s (for example a site's CSP blocked the
@@ -183,23 +217,24 @@ Perso XXL has no network listener. The browser starts a small helper process its
    (browser closed, extension reloaded, service worker restarted).
    - Talks to the extension on stdio with native messaging framing: a 4-byte little-endian length, then UTF-8 JSON
      (`bridge/framing.js`). Host to extension messages are capped at 1 MB by the browsers; the host never sends more:
-     a tool request that would not fit is answered with an error, and an over-long agent text event is truncated.
+     an oversized tool request receives an error. Long agent text and terminal errors are truncated.
      Extension to host messages (screenshots) may be large (the host accepts up to 64 MB).
-   - Refuses to run unless the browser says it was started for our extension: Chrome passes
-     `chrome-extension://<id>/` (plus `--parent-window=…` on Windows), Firefox passes the manifest path and the
-     extension id (`isTrustedCaller`).
+   - Checks the expected caller argument to catch accidental invocation. Chrome passes
+     `chrome-extension://<id>/` (plus `--parent-window=…` on Windows), and Firefox passes the manifest path and
+     extension ID. The manifest is the browser's extension allowlist.
    - Listens on a per-user IPC endpoint so agent-side processes can reach this browser (below), relays their tool
      calls to the extension and the results back, and handles `agent_run` / `agent_cancel` from the extension by
      spawning the user's `claude` / `codex` (`bridge/local-agents.js`).
 2. **MCP server** (`perso-xxl mcp`, `bridge/mcp.js` + `bridge/router.js`). Started by Claude Code, Codex, Cursor, …
-   over stdio. It is an IPC client: it lists the live hosts, connects with the token and sends tool calls to one of
+   over stdio. It is an IPC client: it lists the live hosts, authenticates through challenge-response and sends tool calls to one of
    them. If no browser is reachable it waits up to 40 s (`EXTENSION_WAIT_MS`), polling the run directory, and then
    answers with an error that says to open the browser with the extension installed and to re-run `setup`.
 3. **Extension** (`extension/src/background/native-client.js`). Connects on startup, and reconnects with backoff
    (1, 2, 5, 10, 20, 30 s) and from a 30 s alarm. Status: `connected`, `not-installed` (Chrome: "Specified native
    messaging host not found."; Firefox: "No such native application"), `forbidden`, `error`. It creates a random
    `installId` once (`storage.local`) and sends `hello {protocol, installId, browser, extensionVersion}`; the host
-   answers `hello {protocol, hostVersion, agents}` where `agents` lists the local CLIs it found.
+   answers `hello {protocol, hostVersion, agents, features}`. The extension disconnects and retries on a
+   handshake error or after 3.5 seconds without an answer.
    An open native port keeps the Chrome MV3 service worker alive. Firefox: verified with a 45 s idle test (longer than
    the event page's 30 s idle timeout) that the host process, and so the port, stays up and calls still work.
 
@@ -207,19 +242,24 @@ Perso XXL has no network listener. The browser starts a small helper process its
  Claude Code / Codex / …        browser
  ┌───────────────┐ stdio MCP ┌────────────┐  Unix socket / named pipe   ┌─────────────┐ native messaging  ┌────────────────┐
  │ agent         │ ────────▶ │ perso-xxl  │ ──────────────────────────▶ │ perso-xxl   │ ◀───────────────▶ │ extension      │
- └───────────────┘           │ mcp        │  token + JSON lines          │ host        │  stdio, framed    │ background     │
+ └───────────────┘           │ mcp        │    auth + JSON lines          │ host        │  stdio, framed    │ background     │
                              └────────────┘                              └─────────────┘                   └────────────────┘
 ```
 
 ### Messages
 
 Extension ⇄ host (native messaging, all JSON with `type`): `hello`, `agents` (refresh the CLI list), `call {id, tool,
-args, lockTabId?}` → `result {id, result}`, `agent_run {id, agent, prompt, tabId}` → `agent_event {id, event}` (`event`
+args, lockTabId?}` → `result {id, result}`, `agent_run {id, agent, prompt, tabId, images?}` → `agent_event {id, event}` (`event`
 = `{kind:"text", text}` | `{kind:"tool", name}` | `{kind:"done", text}` | `{kind:"error", message}`), `agent_cancel {id}`,
 `error {message}` (for example a protocol mismatch). `PROTOCOL_VERSION` is 2.
 
-Host ⇄ MCP server (IPC, newline-delimited JSON): `auth {token, role, lockTabId?}` → `welcome {installId, browser,
-extensionVersion, agents, lastActive, pid}` or `error`; then `call {id, tool, args}` → `result {id, result}`.
+The extension sends images only when the host advertises the `images` feature. The host validates the images,
+then gives Claude Code stream-JSON image blocks or Codex temporary files via `--image`.
+
+Host ⇄ MCP server (IPC, newline-delimited JSON): each side contributes a nonce and proves it knows the per-user
+token with HMAC-SHA256. Then the host sends `welcome {installId, instanceId, browser, extensionVersion, agents,
+lastActive, pid}` and handles `call {id, tool, args}` → `result {id, result}`. The authenticated uninstall command
+can shut the host down and disconnect active clients.
 
 ### Local IPC endpoint and token
 
@@ -229,13 +269,14 @@ extensionVersion, agents, lastActive, pid}` or `error`; then `call {id, tool, ar
   notices.
 - **Windows.** A named pipe `\\.\pipe\perso-xxl-<per-user hash>-<installId>-<pid>`, announced by a small JSON file in
   `%LOCALAPPDATA%\Perso XXL\run\`.
-- **Token.** Every client must first send a 256-bit random token read from a 0600 file (`~/.config/perso-xxl/token`,
-  Windows `%LOCALAPPDATA%\Perso XXL\token`), created atomically on first use. It makes a Windows pipe (whose default ACL
-  lets other users open it read-only) as private as a Unix socket. A connection that has not authenticated within 5 s is
-  dropped; the comparison is constant-time.
-- **Choosing a browser.** A session pins one browser by its `installId` (first call, most recently active first) and keeps
-  it; if it disappears the server waits for the same `installId` to come back and falls back to another only after the
-  whole wait. `--browser <installId>` pins up front and never falls back (used for panel agent runs).
+- **Token.** A 256-bit random key is created atomically on first use and validated whenever it is opened.
+  On Unix it lives in a 0600 file at `~/.config/perso-xxl/token`. On Windows it lives in the user's
+  `%LOCALAPPDATA%\Perso XXL\token`. The Windows pipe uses Node's default ACL, which can expose read access
+  to other users. The host requires both authentication proofs before accepting calls. It limits concurrent
+  clients to 64 and gives each 5 seconds to authenticate.
+- **Choosing a browser.** A session pins the first host it uses for its lifetime. If the host closes, start a new
+  session to reconnect. `--browser <installId>` selects a profile when its ID is unambiguous. Panel runs also pass
+  the exact host instance so two copies of a profile cannot redirect a call.
 - **Tab lock.** `--lock-tab <id>` is announced in `auth`; the host adds `lockTabId` to each `call` and the extension passes
   `{ lock: { tabId } }` to the dispatcher, which confines page tools, `list_tabs`, screenshots and modification writes to
   that tab and its site.
@@ -243,7 +284,7 @@ extensionVersion, agents, lastActive, pid}` or `error`; then `call {id, tool, ar
 ### Panel agent runs
 
 `agent_run` makes the host spawn the official CLI non-interactively in an empty temp dir, with Perso XXL as its only MCP
-server (`node <installed cli.js> mcp --browser <installId> --lock-tab <tabId>`) and the tab id in the prompt. A locked
+server (`node <installed cli.js> mcp --browser <installId> --instance <instanceId> --lock-tab <tabId>`) and the tab id in the prompt. A locked
 server never launches agents. The CLIs are found on PATH first, then at the absolute paths `setup` recorded in
 `config.json` (browsers start hosts with a minimal PATH). The spawned CLI is limited to Perso XXL's tools and gets a
 minimal environment (PATH, HOME, locale, proxy and certificate variables, and the CLI's own auth/config variables):
@@ -262,8 +303,8 @@ On Windows an npm-installed CLI is a `.cmd` shim that `spawn` cannot start; `bri
 - **No network listener.** Nothing listens on TCP, so websites can no longer even probe a localhost port (the old design
   accepted WebSocket connections on 127.0.0.1:47820-47829 and relied on `Origin` plus a pairing secret).
 - **Who can start the host.** Only the browser, and only for our extension: the manifests list the extension (`allowed_origins`
-  with the fixed Chrome id, `allowed_extensions` with the Firefox id) and the host re-checks its caller argument. Other
-  extensions cannot connect to it.
+  with the fixed Chrome id, `allowed_extensions` with the Firefox id) and the host checks its caller argument. The browser enforces the manifest allowlist. Local programs can invoke the
+  helper with the same argument, so the IPC boundary is the OS user account.
 - **Who can use the browser through it.** Any program running as the same OS user can read the token file and the socket
   and therefore drive the browser through the helper (read pages, save modifications, take screenshots). That is the same
   boundary as before: the old pairing secret lived in a 0600 file any same-user program could read. Programs of other users
@@ -277,7 +318,7 @@ On Windows an npm-installed CLI is a `.cmd` shim that `spawn` cannot start; `bri
 
 | what | Linux | macOS | Windows |
 |---|---|---|---|
-| bridge copy (`bridge/`, `shared/`, `package.json`; swapped in with renames) | `${XDG_DATA_HOME:-~/.local/share}/perso-xxl/` | `~/Library/Application Support/Perso XXL/` | `%LOCALAPPDATA%\Perso XXL\` |
+| helper snapshots (`bridge/`, `shared/`, `package.json`; stable entry point switched atomically) | `${XDG_DATA_HOME:-~/.local/share}/perso-xxl/` | `~/Library/Application Support/Perso XXL/` | `%LOCALAPPDATA%\Perso XXL\` |
 | launcher (absolute node + cli.js paths) | `bin/perso-xxl-host` (`#!/bin/sh`, 0755) | same | `bin\perso-xxl-host.bat` |
 | token, `config.json` (recorded `claude`/`codex` paths) | `~/.config/perso-xxl/` | same | `%LOCALAPPDATA%\Perso XXL\` |
 | run directory | `$XDG_RUNTIME_DIR/perso-xxl/` | `~/Library/Caches/Perso XXL/run/` | `%LOCALAPPDATA%\Perso XXL\run\` |
@@ -288,14 +329,16 @@ Verified on Linux with Firefox 161 and Zen 1.25b (Gecko 161), each with a temp H
 `~/.mozilla/native-messaging-hosts/<name>.json` and fail to connect when the manifest is only in `~/.config/mozilla/native-messaging-hosts/`
 or `~/.config/zen/native-messaging-hosts/`. Zen has no directory of its own.
 
-Manifests are only written for browsers that are detected (profile directory, binary on PATH, or app bundle); with none
-detected, Chrome and Firefox defaults are written. Snap and Flatpak browsers cannot launch native hosts and get a warning.
-`setup` also registers the MCP server with `claude mcp add --scope user` and `codex mcp add`, using the installed absolute
-paths (no `npx` at run time) and replacing an older registration that points elsewhere. If the extension build is
-present next to the bridge (`dist/chrome`, `dist/firefox`) it is unpacked to `<install dir>/extension/` so "Load unpacked"
-has a stable folder; otherwise the Releases link is printed. `uninstall` removes manifests, registry keys, MCP
-registrations, the install directory, the run directory and the token. `doctor` checks Node, the install, launcher,
-every manifest, registrations and whether a browser host is live.
+On Linux and macOS, setup writes manifests for detected browsers, with Chrome and Firefox fallbacks. Linux honors
+`CHROME_CONFIG_HOME` and `XDG_CONFIG_HOME`. Set `PERSO_XXL_CHROME_USER_DATA_DIR` to register an explicit Chromium
+user-data directory on Linux or macOS. On Windows setup registers all supported browser families so the helper
+works when a browser first opens. Snap and Flatpak browsers cannot launch native hosts.
+
+Setup registers the global MCP entry for Claude Code and Codex. When replacing an old Claude registration, setup
+uses the user scope and restores the previous entry if registration fails. Existing snapshots remain available to
+running helpers during updates. If built extensions are present in `dist/`, setup puts them in
+`<install dir>/extension/`. Uninstall removes the registrations and manifests, stops active hosts, and removes
+the files it installed. Doctor verifies the installation and checks for a connected browser.
 
 **Chrome extension id.** `extension/manifest.json` carries a public `key`, which fixes the id to
 `ehdapacolgofnacdlpiiempklfpjmoop` (listed in `CHROME_EXTENSION_IDS`; `tests/install.test.js` checks that the key produces

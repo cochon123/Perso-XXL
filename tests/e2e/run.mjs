@@ -17,7 +17,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,12 +27,14 @@ import { CHROME_EXTENSION_IDS, MSG } from "../../shared/protocol.js";
 import { connectToHost, listEndpoints } from "../../bridge/ipc.js";
 import { defaultContext } from "../../bridge/paths.js";
 import { readOrCreateToken } from "../../bridge/token.js";
+import { runUiChecks } from "./ui-checks.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const SOURCE_CLI = join(ROOT, "bridge", "cli.js");
 const EXT_DIR = join(ROOT, "dist", "chrome");
 const CHROME = process.env.PXXL_CHROME ?? "/home/cochon/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome";
+const SHOT_DIR = process.env.PXXL_SHOT_DIR ?? "/tmp/pxxl-ui-shots";
 const argv = new Set(process.argv.slice(2));
 const MODEL = "claude-haiku-5-5";
 
@@ -192,12 +194,13 @@ class Cdp {
     };
   }
 
-  async send(method, params = {}) {
+  /** `sessionId` addresses a target attached through this (browser-level) connection with flatten:true. */
+  async send(method, params = {}, sessionId) {
     await this.opened;
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId && { sessionId }) }));
     });
   }
 
@@ -379,8 +382,95 @@ async function expectState(cdp, label, pred, timeoutMs = 10_000) {
   }
 }
 
+// ------------------------------------------------------------------ chat panel UI checks (ui-checks.mjs)
 
-// ------------------------------------------------------------------ real model runs
+/** Lets ui-checks.mjs drive this Chromium: the page over its own CDP session, the panel iframe over a second one. */
+async function chromiumUiEnv({ port, page, tabId, mcp }) {
+  const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+  const browser = new Cdp(version.webSocketDebuggerUrl);
+  let panelSession = null;
+  let panelOrigin = null;
+
+  const panelEval = async (expression, { gesture = false } = {}) => {
+    const r = await browser.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: gesture }, panelSession);
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  };
+  const key = (target, sessionId, params) => target.send("Input.dispatchKeyEvent", params, sessionId);
+
+  return {
+    browser: "chromium",
+    canSend: true,
+    check,
+    expect,
+    waitFor,
+    sleep,
+    log,
+    textOf,
+    callTool: (name, args) => mcp.call(name, { tabId, ...args }),
+    page: {
+      eval: (expression) => page.eval(expression),
+      move: (x, y) => page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
+      async click(x, y, { shift = false } = {}) {
+        const modifiers = shift ? 8 : 0;
+        await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
+        await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1, modifiers });
+        await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1, modifiers });
+      },
+      async key(name) {
+        const codes = { Escape: 27, Enter: 13 };
+        const base = { key: name, code: name, windowsVirtualKeyCode: codes[name] };
+        await key(page, undefined, { type: "keyDown", ...base });
+        await key(page, undefined, { type: "keyUp", ...base });
+      },
+    },
+    panel: {
+      eval: panelEval,
+      /** Run `expression` (which writes to the clipboard) with clipboard permission and a user gesture. */
+      async writeClipboard(expression) {
+        await browser.send("Browser.grantPermissions", { origin: panelOrigin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+        await panelEval(expression, { gesture: true });
+      },
+      async paste() {
+        const base = { key: "v", code: "KeyV", windowsVirtualKeyCode: 86, modifiers: 2, commands: ["paste"] };
+        await key(browser, panelSession, { type: "keyDown", ...base });
+        await key(browser, panelSession, { type: "keyUp", ...base });
+      },
+    },
+    async open() {
+      const worker = await connectToWorker(port);
+      try {
+        await worker.eval(`chrome.tabs.sendMessage(${tabId}, { type: "pxxl:toggle-panel" }).then(() => "ok")`);
+      } finally {
+        worker.close();
+      }
+      const target = await waitFor(async () => {
+        const { targetInfos } = await browser.send("Target.getTargets");
+        return targetInfos.find((t) => t.type === "iframe" && /^chrome-extension:\/\/[^/]+\/panel\/panel\.html/.test(t.url));
+      }, 15_000, 250);
+      panelOrigin = `chrome-extension://${new URL(target.url).host}`;
+      panelSession = (await browser.send("Target.attachToTarget", { targetId: target.targetId, flatten: true })).sessionId;
+      await waitFor(() => panelEval("document.readyState === 'complete' && !!document.querySelector('.panel')"), 15_000, 200);
+    },
+    async screenshot(name) {
+      const { data } = await page.send("Page.captureScreenshot", { format: "png" });
+      await mkdir(SHOT_DIR, { recursive: true });
+      await writeFile(join(SHOT_DIR, `chromium-${name}.png`), Buffer.from(data, "base64"));
+      return Buffer.from(data, "base64");
+    },
+    async configure(settings) {
+      const worker = await connectToWorker(port);
+      try {
+        await worker.eval(`chrome.storage.local.get("settings").then((r) => chrome.storage.local.set({ settings: { ...(r.settings ?? {}), ...${JSON.stringify(settings)} } })).then(() => "ok")`);
+      } finally {
+        worker.close();
+      }
+    },
+    close: () => browser.close(),
+  };
+}
+
+// ------------------------------------------------------------------ agent run
 
 async function findTranscript(sessionId) {
   const base = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "projects");
@@ -466,9 +556,10 @@ async function main() {
   const { server, url: PAGE_URL } = await startFixture();
   const root = await mkdtemp(join(tmpdir(), "pxxl-e2e-"));
   const home = join(root, "home");
-  const profileDir = join(home, ".config", "chromium"); // Chromium reads <user-data-dir>/NativeMessagingHosts
+  const profileDir = join(home, "chromium-profile");
   await mkdir(profileDir, { recursive: true });
   const dirs = { PERSO_XXL_INSTALL_DIR: join(root, "install"), PERSO_XXL_CONFIG_DIR: join(root, "config"), PERSO_XXL_RUN_DIR: join(root, "run") };
+  dirs.PERSO_XXL_CHROME_USER_DATA_DIR = profileDir;
   const installedCli = join(dirs.PERSO_XXL_INSTALL_DIR, "bridge", "cli.js");
   // The browser (and so the helper) gets a minimal PATH: the recorded path of `claude` must be enough.
   const browserEnv = { ...process.env, ...dirs, PATH: "/usr/bin:/bin", ANTHROPIC_MODEL: MODEL };
@@ -665,14 +756,34 @@ async function main() {
       }
     });
 
-    await check("11. browser restart: the same MCP session reconnects to the same browser", async () => {
+    // -------- chat panel: marks on picked elements, image attachments
+    if (!argv.has("--skip-ui")) {
+      await page.send("Page.bringToFront");
+      const ui = await chromiumUiEnv({ port, page, tabId, mcp });
+      try {
+        await runUiChecks(ui);
+      } finally {
+        ui.close();
+        await check("ui end. the fixture page is as it was", async () => {
+          await resetExtensionStorage(port);
+          await reloadPage(page);
+          await expectState(page, "baseline", (s) => shelfVisible(s) && allVisible(s));
+          return "reloaded, nothing saved";
+        });
+      }
+    }
+
+    await check("11. browser restart: a new session can connect while the old session stays closed", async () => {
       const before = await installIdOf(port);
       page.close();
       options.close();
       await stopChrome(chrome);
       await waitFor(() => listEndpoints({ ...defaultContext(), env: { ...process.env, ...dirs } }).length === 0, 10_000, 200);
+      expect((await mcp.call("list_tabs", {})).isError, "previous session should end with its browser host");
+      mcp.close();
+      mcp = startMcp(installedCli, [], mcpEnv);
+      await mcp.initialize();
       const pending = mcp.call("list_tabs", {}, 120_000);
-      await sleep(1000);
       const relaunched = await launchChrome(profileDir, EXT_DIR, browserEnv);
       chrome = relaunched.child;
       port = relaunched.port;

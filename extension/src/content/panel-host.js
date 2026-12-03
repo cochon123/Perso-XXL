@@ -2,14 +2,17 @@
 // shown in an iframe, because anything inside the web page's own DOM tree, even a closed shadow root, sees its
 // keystrokes (composed events reach the page's capture listeners on window/document). What stays here:
 //   - a <pxxl-ui data-pxxl-ui> host (closed shadow root) holding the iframe, and its open/close/drag/position;
-//   - the element picker, which has to run in the page, and the list of elements picked with it;
-//   - publishing the page state (open, URL, picked chips) to the panel with runtime messages.
+//   - the element picker, which has to run in the page, the list of elements picked with it, and their marks
+//     (outline + numbered badge, see marks.js);
+//   - publishing the page state (open, URL, picking, picked chips) to the panel with runtime messages.
 // There is no window.postMessage channel: the page can post messages too. The panel asks for things through
 // the background (RPC.PANEL_*, RPC.PICKER_*), which forwards them here with tabs.sendMessage.
 
 import { RPC } from "../common/messages.js";
 import styles from "./panel-host.css";
 import { attachStylesheet } from "./stylesheet.js";
+import { createMarks } from "./marks.js";
+import { createOverlay } from "./overlay.js";
 import { createPicker } from "./picker.js";
 
 const HOST_TAG = "pxxl-ui";
@@ -43,7 +46,7 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
-export function createPanelHost({ runtime = chrome.runtime } = {}) {
+export function createPanelHost({ runtime = chrome.runtime, overlayMode = "closed", isTrusted } = {}) {
   let shadow = null; // built on first open
   let box = null;
   let frame = null;
@@ -56,6 +59,9 @@ export function createPanelHost({ runtime = chrome.runtime } = {}) {
   let picker = null;
   let nextChipId = 1;
   let picked = []; // [{ id, el }]
+  let round = new Set(); // ids picked since the picker started, which cancelling takes back
+  const overlay = createOverlay({ document, mode: overlayMode });
+  const marks = createMarks({ window, overlay, onGone: (ids) => removePicked(ids) });
 
   const send = (message) => {
     try {
@@ -71,6 +77,7 @@ export function createPanelHost({ runtime = chrome.runtime } = {}) {
       type: RPC.PAGE_STATE,
       open,
       url: location.href,
+      picking: Boolean(picker?.isActive()),
       chips: picked.map(({ id, el: node }) => ({ id, label: chipLabel(node) })),
     });
   }
@@ -95,6 +102,8 @@ export function createPanelHost({ runtime = chrome.runtime } = {}) {
       src: runtime.getURL(PANEL_PAGE),
       title: "Perso XXL",
       referrerpolicy: "no-referrer",
+      // The panel's "Copy" buttons use the Clipboard API, which a cross-origin frame may not use otherwise.
+      allow: "clipboard-write",
     });
     // The page can still reach the frame as `window.frames[n]` and navigate it somewhere else, which would put the
     // page's own content under our chrome. The panel loads exactly once, so any later load is thrown away.
@@ -144,50 +153,88 @@ export function createPanelHost({ runtime = chrome.runtime } = {}) {
     if (!shadow) return;
     open = next;
     box.hidden = !next;
+    marks.setVisible(next);
     if (next) frame.focus();
-    else picker?.stop();
-    box.style.visibility = "";
+    else stopPicking({ discard: false });
     publish();
   }
 
   // ---- picker
   function startPicker() {
-    if (!open) return;
+    if (!open || picker?.isActive()) return;
     picker ??= createPicker({
       document,
       window,
+      overlay,
+      isTrusted,
       onPick: (node, { additive }) => {
-        picked.push({ id: nextChipId++, el: node });
-        publish();
-        // Shift+click keeps the picker running, so the panel stays out of the way until it ends.
-        if (!additive) reveal();
+        const known = picked.find((entry) => entry.el === node);
+        if (known && additive) {
+          // Shift+click on a picked element takes it back out.
+          removePicked([known.id]);
+        } else if (!known) {
+          const id = nextChipId++;
+          picked.push({ id, el: node });
+          round.add(id);
+          syncPicked();
+        }
+        if (!additive) pickingEnded();
+        else publish();
       },
-      onCancel: reveal,
+      onDone: pickingEnded,
+      onCancel: () => {
+        discardRound();
+        pickingEnded();
+      },
     });
-    box.style.visibility = "hidden";
-    // Keys must reach the page (Escape cancels the picker), not the hidden iframe.
+    round = new Set();
+    // The panel shrinks to a strip (its pick button pressed, with the hint) so the page stays visible. Keys must
+    // reach the page (Escape / Enter end picking), not the iframe.
+    box.dataset.picking = "";
     frame.blur();
     window.focus();
     picker.start();
-  }
-
-  function reveal() {
-    box.style.visibility = "";
-    frame.focus();
-  }
-
-  function removePicked(id) {
-    picked = picked.filter((entry) => entry.id !== id);
     publish();
   }
 
+  /** The picker ended on its own (a plain click, Enter or Escape): give the panel back. */
+  function pickingEnded() {
+    delete box.dataset.picking;
+    if (open) frame.focus();
+    publish();
+  }
+
+  /** End picking from outside the page (the panel's Done/Cancel, closing the panel). */
+  function stopPicking({ discard }) {
+    if (!picker?.isActive()) return;
+    picker.stop();
+    if (discard) discardRound();
+    pickingEnded();
+  }
+
+  /** Take back the elements picked since the picker started. */
+  function discardRound() {
+    picked = picked.filter(({ id }) => !round.has(id));
+    round = new Set();
+    syncPicked();
+  }
+
+  function syncPicked() {
+    marks.sync(picked);
+  }
+
+  function removePicked(ids) {
+    picked = picked.filter((entry) => !ids.includes(entry.id));
+    syncPicked();
+    publish();
+  }
+
+  const clearPicked = () => removePicked(picked.map(({ id }) => id));
+
   /** Elements the user picked that are still on the page. */
   function pickedElements() {
-    const alive = picked.filter(({ el: node }) => node.isConnected);
-    if (alive.length !== picked.length) {
-      picked = alive;
-      publish();
-    }
+    const gone = picked.filter(({ el: node }) => !node.isConnected).map(({ id }) => id);
+    if (gone.length) removePicked(gone);
     return picked.map(({ el: node }) => node);
   }
 
@@ -234,8 +281,25 @@ export function createPanelHost({ runtime = chrome.runtime } = {}) {
         case RPC.PICKER_START:
           startPicker();
           return true;
+        case RPC.PICKER_DONE:
+          stopPicking({ discard: false });
+          return true;
+        case RPC.PICKER_CANCEL:
+          stopPicking({ discard: true });
+          return true;
         case RPC.PICKER_REMOVE:
-          removePicked(message.id);
+          removePicked([message.id]);
+          return true;
+        case RPC.PICKER_HIGHLIGHT:
+          marks.highlight(message.id ?? null);
+          return true;
+        case RPC.PICKER_REVEAL:
+          marks.reveal(message.id);
+          return true;
+        case RPC.PICKER_CLEAR:
+          // `ids`: only what one finished message used. Without: everything.
+          if (Array.isArray(message.ids)) removePicked(message.ids);
+          else clearPicked();
           return true;
         default:
           return false;

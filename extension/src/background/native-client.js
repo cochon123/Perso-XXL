@@ -1,9 +1,11 @@
 // The extension's link to the local helper: a native messaging port (see docs/ARCHITECTURE.md).
 // The browser starts the helper (`perso-xxl host`) when we connect and stops it when the port closes.
 
-import { HOST_NAME, MSG, PROTOCOL_VERSION } from "../../../shared/protocol.js";
+import { FEATURES, HOST_NAME, MSG, PROTOCOL_VERSION } from "../../../shared/protocol.js";
 
 const INSTALL_ID_KEY = "installId";
+const HELLO_TIMEOUT_MS = 3500;
+const EMPTY_INFO = { hostVersion: null, agents: [], features: [] };
 const BACKOFF_MS = [1000, 2000, 5000, 10_000, 20_000, 30_000];
 
 /** Chrome: "Specified native messaging host not found." Firefox: "No such native application <name>". */
@@ -30,7 +32,8 @@ export function createNativeClient({
   let port = null;
   let state = "idle";
   let detail = "";
-  let info = { hostVersion: null, agents: [] };
+  let info = EMPTY_INFO;
+  let helloTimer = null;
   let attempt = 0;
   let retryTimer = null;
   let installIdPromise = null;
@@ -73,9 +76,17 @@ export function createNativeClient({
 
   function onMessage(current, message) {
     if (current !== port || !message || typeof message !== "object") return;
+    if (state !== "connected" && message.type !== MSG.HELLO && message.type !== MSG.ERROR) return;
     switch (message.type) {
       case MSG.HELLO:
-        info = { hostVersion: message.hostVersion ?? null, agents: Array.isArray(message.agents) ? message.agents : [] };
+        if (message.protocol !== PROTOCOL_VERSION) return failPort(current, "The helper and browser extension use different protocol versions.");
+        clearTimer(helloTimer);
+        helloTimer = null;
+        info = {
+          hostVersion: message.hostVersion ?? null,
+          agents: Array.isArray(message.agents) ? message.agents : [],
+          features: Array.isArray(message.features) ? message.features : [],
+        };
         attempt = 0;
         setState("connected");
         break;
@@ -84,14 +95,15 @@ export function createNativeClient({
         onChange();
         break;
       case MSG.ERROR:
-        setState("error", String(message.message ?? "The helper reported an error."));
-        break;
+        return failPort(current, String(message.message ?? "The helper reported an error."));
       case MSG.CALL: {
         // The helper confines calls from a tab-locked agent run to that tab; the dispatcher enforces it.
         const options = Number.isInteger(message.lockTabId) ? [{ lock: { tabId: message.lockTabId } }] : [];
         dispatcher
           .run(message.tool, message.args, ...options)
-          .then((result) => post({ type: MSG.RESULT, id: message.id, result }));
+          .then((result) => {
+            if (current === port) post({ type: MSG.RESULT, id: message.id, result });
+          });
         break;
       }
       case MSG.AGENT_EVENT: {
@@ -104,12 +116,27 @@ export function createNativeClient({
     }
   }
 
-  function onDisconnect(current) {
-    if (current !== port) return;
+  function detach() {
     port = null;
+    clearTimer(helloTimer);
+    helloTimer = null;
+    info = EMPTY_INFO;
+    endRuns("The Perso XXL helper on your computer stopped.");
+  }
+
+  function failPort(current, message) {
+    if (current !== port) return;
+    detach();
+    setState("error", message);
+    current.disconnect();
+    scheduleRetry();
+  }
+
+  function onDisconnect(current) {
     // Chrome reports the reason in runtime.lastError (which must be read here), Firefox on the port.
     const reason = current.error?.message ?? runtime.lastError?.message ?? "";
-    endRuns("The Perso XXL helper on your computer stopped.");
+    if (current !== port) return;
+    detach();
     if (NOT_INSTALLED.test(reason)) setState("not-installed", reason);
     else if (FORBIDDEN.test(reason)) setState("forbidden", reason);
     else setState(state === "connected" ? "connecting" : "error", reason);
@@ -130,9 +157,17 @@ export function createNativeClient({
     if (port) return;
     clearTimer(retryTimer);
     retryTimer = null;
-    const id = await installId();
+    let id;
+    try {
+      id = await installId();
+    } catch (error) {
+      installIdPromise = null;
+      setState("error", error?.message ?? String(error));
+      scheduleRetry();
+      return;
+    }
     if (port) return;
-    setState("connecting");
+    if (state === "idle") setState("connecting");
     let opened;
     try {
       opened = runtime.connectNative(HOST_NAME);
@@ -144,7 +179,10 @@ export function createNativeClient({
     port = opened;
     opened.onMessage.addListener((message) => onMessage(opened, message));
     opened.onDisconnect.addListener(() => onDisconnect(opened));
-    post({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, installId: id, browser: browserName, extensionVersion });
+    helloTimer = setTimer(() => failPort(opened, "The helper did not finish connecting."), HELLO_TIMEOUT_MS);
+    if (!post({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, installId: id, browser: browserName, extensionVersion })) {
+      failPort(opened, "The helper could not be reached.");
+    }
   }
 
   /** Wakes the connection logic: reconnects now unless a port is already open. */
@@ -157,31 +195,35 @@ export function createNativeClient({
   }
 
   /** Resolves true once connected, false after `ms`. */
-  function connectedWithin(ms) {
+  function connectedWithin(ms, signal) {
+    if (signal?.aborted) return Promise.resolve(false);
     if (state === "connected") return Promise.resolve(true);
     return new Promise((resolve) => {
       const done = (value) => {
         clearTimer(timer);
         waiters.delete(wake);
+        signal?.removeEventListener("abort", abort);
         resolve(value);
       };
       const wake = () => done(true);
+      const abort = () => done(false);
       const timer = setTimer(() => done(false), ms);
       waiters.add(wake);
+      signal?.addEventListener("abort", abort, { once: true });
     });
   }
 
   const status = () => ({ state, detail, ...info });
 
   /** The helper can run `agent` (a local CLI it found) right now. */
-  const canRun = (agent) => state === "connected" && info.agents.includes(agent);
+  const canRun = (agent, feature) => state === "connected" && info.agents.includes(agent) && (!feature || info.features.includes(feature));
 
   /** Starts a local CLI run through the helper. `onEvent` receives agent_event payloads. */
-  function startAgentRun({ agent, prompt, tabId, onEvent }) {
-    if (!canRun(agent)) throw new Error(`The Perso XXL helper cannot run ${agent}.`);
+  function startAgentRun({ agent, prompt, tabId, images = [], onEvent }) {
+    if (!canRun(agent, images.length ? FEATURES.IMAGES : undefined)) throw new Error(`The Perso XXL helper cannot run ${agent}.`);
     const id = crypto.randomUUID();
     runs.set(id, onEvent);
-    if (!post({ type: MSG.AGENT_RUN, id, agent, prompt, tabId })) {
+    if (!post({ type: MSG.AGENT_RUN, id, agent, prompt, tabId, ...(images.length && { images }) })) {
       runs.delete(id);
       throw new Error("The Perso XXL helper is not reachable.");
     }

@@ -37,7 +37,12 @@ function fakeBrowser({ tabs = [tab()], sendMessage } = {}) {
         if (!found) throw new Error("No tab");
         return found;
       }),
-      update: vi.fn(async () => {}),
+      update: vi.fn(async (id, changes) => {
+        const target = tabs.find((t) => t.id === id);
+        if (target && changes.active) {
+          for (const t of tabs) if (t.windowId === target.windowId) t.active = t.id === id;
+        }
+      }),
       captureVisibleTab: vi.fn(async () => "data:image/png;base64,AAAA"),
       sendMessage: vi.fn(sendMessage ?? (async () => ({ content: [{ type: "text", text: "ok" }] }))),
     },
@@ -530,7 +535,8 @@ describe("agent runner", () => {
     const dispatcher = { run: vi.fn(async () => ({ content: [{ type: "text", text: "tool ok" }] })) };
     const events = [];
     const runner = createAgentRunner({ store, history, dispatcher, helper, fetchFn, ...extra });
-    const send = (text) => runner.run({ tab: sender, text, signal: new AbortController().signal, emit: (e) => events.push(e) });
+    const send = (text, images, signal = new AbortController().signal) =>
+      runner.run({ tab: sender, text, images, signal, emit: (e) => events.push(e) });
     return { send, events, history, dispatcher, store };
   };
 
@@ -570,7 +576,7 @@ describe("agent runner", () => {
     });
     const { send, events } = await setup({ provider: "codex" }, helper);
     await send("hide shorts");
-    expect(events.map((e) => e.kind)).toEqual(["tool", "text", "done"]);
+    expect(events.map((e) => e.kind)).toEqual(["accepted", "tool", "text", "done"]);
     expect(helper.startAgentRun).toHaveBeenCalledWith(expect.objectContaining({ agent: "codex", prompt: "hide shorts", tabId: 5 }));
   });
 
@@ -601,6 +607,37 @@ describe("agent runner", () => {
     expect(events.at(-1)).toMatchObject({ kind: "error", code: "no_data_consent" });
     expect(events.at(-1).message).toContain("OpenAI");
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("tells the user to update an old helper instead of dropping their images", async () => {
+    const png = { mimeType: "image/png", data: "x" };
+    const helper = idleHelper("connected", { connectedWithin: async () => true, canRun: (_agent, feature) => !feature });
+    const { send, events } = await setup({ provider: "claude" }, helper);
+    await send("look", [png]);
+    expect(helper.startAgentRun).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: "error", message: expect.stringMatching(/out of date.*images/s) });
+  });
+
+  it("does not start a local run when Stop came while it waited for the helper", async () => {
+    const abort = new AbortController();
+    const helper = idleHelper("connecting", {
+      connectedWithin: vi.fn((_ms, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true }))),
+      canRun: () => true,
+    });
+    const { send, events } = await setup({ provider: "claude" }, helper);
+    const running = send("hi", [], abort.signal);
+    await vi.waitFor(() => expect(helper.connectedWithin).toHaveBeenCalled());
+    abort.abort();
+    await running;
+    expect(helper.startAgentRun).not.toHaveBeenCalled();
+    expect(events).toEqual([{ kind: "done", text: "", cancelled: true }]);
+  });
+
+  it("emits accepted only once the run really starts, never for a refused message", async () => {
+    const { send, events } = await setup({}, undefined);
+    await send("hi");
+    expect(events.map((e) => e.kind)).toEqual(["error"]);
   });
 
   it("passes the panel's tab id to tools", async () => {
@@ -709,12 +746,12 @@ describe("native client", () => {
     await tick();
     expect(firefox.client.status().state).toBe("not-installed");
 
-    expect(chrome.timers.map((t) => t.ms)).toEqual([1000]);
-    chrome.timers[0].fn();
+    expect(chrome.timers.map((t) => t.ms)).toEqual([3500, 1000]);
+    chrome.timers[1].fn();
     await tick();
     await tick();
     expect(chrome.runtime.connectNative).toHaveBeenCalledTimes(2);
-    expect(chrome.timers.map((t) => t.ms)).toEqual([1000, 2000]);
+    expect(chrome.timers.map((t) => t.ms)).toEqual([3500, 1000, 3500, 2000]);
   });
 
   it("distinguishes a forbidden host and other errors", async () => {
@@ -737,11 +774,25 @@ describe("native client", () => {
     expect(events).toEqual([{ kind: "error", message: "The Perso XXL helper on your computer stopped." }]);
   });
 
-  it("shows an error the helper reports (protocol mismatch)", async () => {
+  it("disconnects after a failed handshake and recovers after retry", async () => {
     const { client, ports } = setup();
     await client.connect();
     ports[0].receive({ type: MSG.ERROR, message: "protocol 2 vs 3" });
     expect(client.status()).toMatchObject({ state: "error", detail: "protocol 2 vs 3" });
+    await client.ensureConnected();
+    expect(ports).toHaveLength(2);
+    expect(client.status().detail).toBe("protocol 2 vs 3");
+    ports[1].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, agents: ["claude"], features: ["images"] });
+    expect(client.canRun("claude", "images")).toBe(true);
+  });
+
+  it("closes a port that never sends hello", async () => {
+    const { client, ports, timers } = setup();
+    await client.connect();
+    timers[0].fn();
+    expect(client.status()).toMatchObject({ state: "error", detail: expect.stringContaining("did not finish") });
+    await client.ensureConnected();
+    expect(ports).toHaveLength(2);
   });
 
   it("only offers agents the helper found, relays runs and events, and cancels", async () => {

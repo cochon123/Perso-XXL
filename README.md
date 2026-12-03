@@ -20,13 +20,19 @@ Your changes are saved per site, come back every visit, and can be turned off in
 ## Install (2 minutes)
 
 **Chrome, Edge, Brave, Arc**
-1. Download `perso-xxl-chrome-*.zip` from the [latest release](https://github.com/cochon123/Perso-XXL/releases/latest) and unzip it.
+1. Download `perso-xxl-chrome-*.zip` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0) and unzip it.
 2. Open `chrome://extensions`, switch on **Developer mode** (top right), click **Load unpacked**, pick the unzipped folder.
 
 **Firefox**
-- Install `perso-xxl-firefox-*.xpi` from the [latest release](https://github.com/cochon123/Perso-XXL/releases/latest) when it's there (signed builds).
+- Install `perso-xxl-firefox-*.xpi` from the [native messaging release](https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0) when it's there (signed builds).
   Otherwise: `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → pick `manifest.json` from the unzipped Firefox zip (lasts until Firefox restarts).
 - Then open the Perso XXL settings and click **Allow Perso XXL on all websites** (Firefox asks for this separately).
+
+### Upgrade from v1.0
+
+Chrome-family browsers assign the new build a fixed extension ID. In the old extension's settings, use **Export all** to save your modifications. Load the new build, then use **Import…** in its settings before removing the old extension. Firefox and Zen keep the same extension ID.
+
+Run setup again to update your agent registrations, then start a new chat. If you close or restart the browser during an agent session, start a fresh chat to reconnect.
 
 ## Use it
 
@@ -34,8 +40,7 @@ Pick **one** of these. You can mix them.
 
 ### A. From your AI agent: Claude Code, Codex, Cursor, …
 
-If you already pay for Claude or ChatGPT, this costs nothing extra: your agent does the thinking,
-Perso XXL gives it hands in your browser.
+Perso XXL runs locally and uses your signed-in Claude Code or Codex session. Model usage counts toward your agent plan.
 
 After installing the extension (above), just tell your agent:
 
@@ -61,7 +66,9 @@ It registers the MCP server in Claude Code and Codex. For any other MCP client (
 ```
 
 `npx -y github:cochon123/Perso-XXL doctor` checks that everything can talk to each other.
-Snap and Flatpak browsers cannot start the helper: use a regular browser install.
+Snap and Flatpak browsers cannot start the helper. Use a regular browser install.
+If you launch Chromium with a custom `--user-data-dir` on Linux or macOS, set
+`PERSO_XXL_CHROME_USER_DATA_DIR` to that absolute directory when you run setup, doctor and uninstall.
 </details>
 
 ### B. From the chat panel in the browser

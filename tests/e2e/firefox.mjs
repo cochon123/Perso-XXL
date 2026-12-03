@@ -24,6 +24,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { listEndpoints } from "../../bridge/ipc.js";
 import { defaultContext } from "../../bridge/paths.js";
+import { runUiChecks } from "./ui-checks.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
@@ -34,6 +35,7 @@ const EXT_ID = "perso-xxl@cochon123.github.io";
 // Fixed internal UUID (pref extensions.webextensions.uuids) so extension pages have a known URL.
 const EXT_UUID = "6f1c2a4e-9b7d-4e3a-8c51-2d0e7b9a4f10";
 const EXT_ORIGIN = `moz-extension://${EXT_UUID}`;
+const SHOT_DIR = process.env.PXXL_SHOT_DIR ?? "/tmp/pxxl-ui-shots";
 const argv = new Set(process.argv.slice(2));
 
 const EXPECTED_TOOLS = [
@@ -676,6 +678,68 @@ async function main() {
       const path = await screenshotContext(bidi, fixtureTab, "panel-open");
       return `saved ${path}`;
     });
+
+    // -------- picked-element marks and image attachments (shared with the Chromium run, see ui-checks.mjs)
+    if (!argv.has("--skip-ui")) {
+      const KEYS = { Escape: "\uE00C", Enter: "\uE007", Shift: "\uE008", Control: "\uE009" };
+      const panelContext = async () => (await childContexts(bidi, fixtureTab)).find((c) => c.url.startsWith(`${EXT_ORIGIN}/panel/panel.html`))?.context;
+      const perform = (actions) => bidi.send("input.performActions", { context: fixtureTab, actions });
+      const pointer = (...steps) => ({ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: steps });
+      const at = (x, y) => ({ type: "pointerMove", x: Math.round(x), y: Math.round(y), origin: "viewport" });
+      const panelEval = async (expression, userActivation = false) => {
+        const r = await bidi.send("script.evaluate", {
+          expression,
+          target: { context: await panelContext() },
+          awaitPromise: true,
+          resultOwnership: "none",
+          userActivation,
+          serializationOptions: { maxObjectDepth: 0 },
+        });
+        if (r.type === "exception") throw new Error(r.exceptionDetails?.text ?? "script exception");
+        return r.result.type === "undefined" || r.result.type === "null" ? null : (r.result.value ?? r.result.type);
+      };
+      const ui = {
+        browser: "firefox",
+        // The panel's data-collection consent cannot be granted from a script, so a message cannot reach a model here.
+        canSend: false,
+        check, expect, waitFor, sleep, log, textOf,
+        callTool: (name, args) => bridge.call(name, { tabId, ...args }),
+        page: {
+          eval: (expression) => bidi.evalIn(fixtureTab, expression),
+          move: (x, y) => perform([pointer(at(x, y))]),
+          async click(x, y, { shift = false } = {}) {
+            const shiftKey = (type) => perform([{ type: "key", id: "kb", actions: [{ type, value: KEYS.Shift }] }]);
+            if (shift) await shiftKey("keyDown");
+            try {
+              await perform([pointer(at(x, y), { type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 })]);
+            } finally {
+              if (shift) await shiftKey("keyUp");
+            }
+          },
+          key: (name) => perform([{ type: "key", id: "kb", actions: [{ type: "keyDown", value: KEYS[name] }, { type: "keyUp", value: KEYS[name] }] }]),
+        },
+        panel: {
+          eval: (expression) => panelEval(expression),
+          writeClipboard: (expression) => panelEval(expression, true),
+          paste: () =>
+            perform([{ type: "key", id: "kb", actions: [{ type: "keyDown", value: KEYS.Control }, { type: "keyDown", value: "v" }, { type: "keyUp", value: "v" }, { type: "keyUp", value: KEYS.Control }] }]),
+        },
+        async open() {
+          // The panel is already open from the checks above; just make sure it has loaded.
+          await waitFor(async () => (await panelContext()) && (await panelEval("!!document.querySelector('.panel')")), 15_000, 250);
+        },
+        async screenshot(name) {
+          const { data } = await bidi.send("browsingContext.captureScreenshot", { context: fixtureTab });
+          await mkdir(SHOT_DIR, { recursive: true });
+          await writeFile(join(SHOT_DIR, `firefox-${name}.png`), Buffer.from(data, "base64"));
+          return Buffer.from(data, "base64");
+        },
+        configure: (settings) =>
+          bidi.evalIn(optionsTab, `browser.storage.local.get("settings").then((r) => browser.storage.local.set({ settings: { ...(r.settings ?? {}), ...${JSON.stringify(settings)} } })).then(() => "ok")`),
+      };
+      await runUiChecks(ui);
+      await bidi.evalIn(fixtureTab, "window.scrollTo(0, 0), 'ok'");
+    }
 
     // Strict CSP: a page whose CSP forbids every frame. Chrome does not apply it to extension frames; Firefox is unverified.
     const strictTab = await openTab(bidi, STRICT_URL);

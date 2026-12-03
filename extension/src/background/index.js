@@ -2,6 +2,7 @@
 // Listeners are registered synchronously at top level so a restarted worker handles the event that woke it.
 
 import { AGENT_PORT, RPC } from "../common/messages.js";
+import { sanitizeImages } from "../../../shared/images.js";
 import { isConfigured } from "../common/providers.js";
 import { createStore } from "../common/storage.js";
 import { createAgentRunner } from "./agent-runner.js";
@@ -72,10 +73,8 @@ chrome.tabs.onRemoved.addListener((tabId) => history.clear(tabId));
 const helperStatus = () => ({ helper: helper.status() });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (panelRelay.handle(message, sender)) {
-    sendResponse({ ok: true });
-    return false;
-  }
+  if (panelRelay.handleState(message, sender)) return false;
+  if (panelRelay.handle(message, sender, sendResponse)) return true;
   switch (message?.type) {
     case RPC.PANEL_OPENED:
       helper.ensureConnected();
@@ -106,7 +105,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 // One port per chat message, opened by the panel page (an extension iframe in the tab: `port.sender.tab` is that tab
-// in Chrome and Firefox, which is how the agent knows which tab the chat belongs to). The panel posts {type:"run", text} or {type:"cancel"}; events stream back.
+// in Chrome and Firefox, which is how the agent knows which tab the chat belongs to). The panel posts
+// {type:"run", text, images?: [{mimeType, data}]} or {type:"cancel"}; events stream back. The iframe is not trusted:
+// the images are validated here again.
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== AGENT_PORT || !port.sender?.tab) return;
   const tab = port.sender.tab;
@@ -121,7 +122,11 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => abort.abort());
   port.onMessage.addListener((message) => {
     if (message?.type === "cancel") abort.abort();
-    else if (message?.type === "run" && typeof message.text === "string") runner.run({ tab, text: message.text, signal: abort.signal, emit });
+    else if (message?.type === "run" && typeof message.text === "string") {
+      const { images, error } = sanitizeImages(message.images);
+      if (error) emit({ kind: "error", message: error });
+      else runner.run({ tab, text: message.text, images, signal: abort.signal, emit });
+    }
   });
 });
 

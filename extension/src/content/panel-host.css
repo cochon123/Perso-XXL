@@ -30,6 +30,11 @@
   animation: rise 180ms ease-out;
 }
 
+/* While the picker runs the frame shrinks to a strip (the panel page shows its hint and pressed pick button there). */
+.box[data-picking] {
+  height: 72px;
+}
+
 @keyframes rise {
   from {
     opacity: 0;

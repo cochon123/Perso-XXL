@@ -1,56 +1,78 @@
-// The per-user token every IPC client presents to a host. It lives in a 0600 file in the user's config dir,
-// created on first use by whichever process needs it first (host or MCP server). See docs/ARCHITECTURE.md.
+// The per-user key for local IPC challenge-response authentication.
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, normalize, parse, sep } from "node:path";
 import { tokenFile } from "./paths.js";
 
-const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
+export const nonce = () => randomBytes(32).toString("hex");
+export const isNonce = (text) => typeof text === "string" && /^[0-9a-f]{64}$/.test(text);
 
-function readToken(file) {
-  try {
-    const text = readFileSync(file, "utf8").trim();
-    return TOKEN_PATTERN.test(text) ? text : null;
-  } catch {
-    return null;
+/** Check components from the root down. A root-owned sticky directory such as /tmp is safe for user-owned entries. */
+export function checkPrivateDir(dir, uid, { privateLeaf = false } = {}) {
+  if (uid == null) return;
+  if (!isAbsolute(dir)) throw new Error(`Expected an absolute directory path: ${dir}`);
+  if (dir.split(sep).includes("..")) throw new Error(`Unexpected parent directory component: ${dir}`);
+  if (process.platform === "darwin" && /^\/(tmp|var)(\/|$)/.test(dir)) dir = "/private" + dir;
+  const root = parse(dir).root;
+  const parts = normalize(dir).slice(root.length).split(sep).filter(Boolean);
+  let path = root;
+  for (const [index, part] of parts.entries()) {
+    path = path === root ? root + part : path + sep + part;
+    const info = lstatSync(path);
+    const leaf = index === parts.length - 1;
+    const sharedSticky = !leaf && info.uid === 0 && info.mode & 0o1000;
+    if (!info.isDirectory() || (info.uid !== 0 && info.uid !== uid) || ((info.mode & 0o022) && !sharedSticky) ||
+        (leaf && privateLeaf && (info.uid !== uid || info.mode & 0o077))) {
+      throw new Error(`Unsafe Perso XXL directory: ${path}`);
+    }
   }
 }
 
-/**
- * The token in `file`, created if missing. Creation is atomic (write a private temp file, then hard-link it into
- * place, which fails if another process got there first), so a reader never sees a half-written token.
- */
-export function readOrCreateToken(file = tokenFile()) {
-  const existing = readToken(file);
-  if (existing) return existing;
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  const token = randomBytes(32).toString("hex");
-  writeFileSync(temp, `${token}\n`, { mode: 0o600 });
+function readToken(file, uid) {
+  const descriptor = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    chmodSync(temp, 0o600);
-    linkSync(temp, file);
-    return token;
-  } catch (err) {
-    if (err.code !== "EEXIST") throw err;
-    // Somebody else won. A pre-existing but malformed file is replaced.
-    const winner = readToken(file);
-    if (winner) return winner;
-    unlinkSync(file);
-    linkSync(temp, file);
-    return token;
+    const info = fstatSync(descriptor);
+    if (!info.isFile() || info.size > 128 || (uid != null && (info.uid !== uid || info.mode & 0o077))) {
+      throw new Error(`Unsafe Perso XXL token file: ${file}`);
+    }
+    const text = readFileSync(descriptor, "utf8").trim();
+    if (!isNonce(text)) throw new Error(`Invalid Perso XXL token file: ${file}`);
+    return text;
   } finally {
-    try {
-      unlinkSync(temp);
-    } catch {}
+    closeSync(descriptor);
   }
 }
 
-/** Constant-time comparison of a presented token with the real one. */
+export function readOrCreateToken(file = tokenFile(), { create = true } = {}) {
+  const uid = process.getuid?.();
+  if (create) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  checkPrivateDir(dirname(file), uid);
+  try {
+    return readToken(file, uid);
+  } catch (error) {
+    if (!create || error.code !== "ENOENT") throw error;
+  }
+  const temp = `${file}.${nonce()}.tmp`;
+  const token = nonce();
+  writeFileSync(temp, `${token}\n`, { mode: 0o600, flag: "wx" });
+  try {
+    linkSync(temp, file);
+    return token;
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    return readToken(file, uid);
+  } finally {
+    unlinkSync(temp);
+  }
+}
+
+export function ipcProof(token, side, clientNonce, hostNonce, role, lockTabId) {
+  if (!isNonce(token)) return null;
+  const data = JSON.stringify(["perso-xxl", side, clientNonce, hostNonce, role, lockTabId]);
+  return createHmac("sha256", token).update(data).digest("hex");
+}
+
 export function tokensMatch(presented, expected) {
-  if (typeof presented !== "string" || typeof expected !== "string") return false;
-  const a = Buffer.from(presented);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
+  return isNonce(presented) && isNonce(expected) && timingSafeEqual(Buffer.from(presented, "hex"), Buffer.from(expected, "hex"));
 }

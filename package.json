@@ -1,6 +1,6 @@
 {
   "name": "perso-xxl",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Change how any website looks by describing it. Browser extension + MCP tools for Claude Code, Codex and friends.",
   "type": "module",
   "license": "MIT",

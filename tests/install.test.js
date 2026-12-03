@@ -202,7 +202,7 @@ function memoryIo({ dirs = [], files = {}, which = {}, agents = {}, runResults =
 }
 
 describe("setup, as it would run on each OS", () => {
-  it("Windows: launcher .bat, manifest files, HKCU keys for the browsers present", () => {
+  it("Windows: launcher .bat, manifest files and HKCU keys even before a browser has opened", () => {
     const ctx = win();
     const io = memoryIo({ dirs: ["C:\\Users\\me\\AppData\\Local\\Microsoft\\Edge\\User Data", "C:\\Users\\me\\AppData\\Roaming\\Mozilla\\Firefox"] });
     const lines = [];
@@ -216,10 +216,9 @@ describe("setup, as it would run on each OS", () => {
     expect(firefoxManifest.allowed_extensions).toEqual([FIREFOX_EXTENSION_ID]);
 
     const regs = io.runs.filter(([cmd]) => cmd === "reg");
-    expect(regs).toEqual([
-      ["reg", ...registryAdd(`Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`, windowsManifestPath("chrome", ctx))],
-      ["reg", ...registryAdd(`Software\\Mozilla\\NativeMessagingHosts\\${HOST_NAME}`, windowsManifestPath("firefox", ctx))],
-    ]);
+    expect(regs).toHaveLength(5);
+    expect(regs).toContainEqual(["reg", ...registryAdd(`Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`, windowsManifestPath("chrome", ctx))]);
+    expect(regs).toContainEqual(["reg", ...registryAdd(`Software\\Mozilla\\NativeMessagingHosts\\${HOST_NAME}`, windowsManifestPath("firefox", ctx))]);
     expect(result.errors).toEqual([]);
     expect(lines.join("\n")).toContain("Microsoft Edge: native host registered");
   });
@@ -281,6 +280,7 @@ function realUser({ withCodex = true } = {}) {
   mkdirSync(home, { recursive: true });
   mkdirSync(bin);
   const state = join(root, "registrations.json");
+  const claudeConfig = join(home, ".claude.json");
   const stub = (name) => {
     const file = join(bin, name);
     writeFileSync(
@@ -291,10 +291,18 @@ const state = ${JSON.stringify(state)};
 const db = fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")) : {};
 const args = process.argv.slice(2);
 const [group, verb, ...rest] = args;
-const save = () => fs.writeFileSync(state, JSON.stringify(db));
+const save = () => {
+  fs.writeFileSync(state, JSON.stringify(db));
+  if (${JSON.stringify(name)} === "claude") {
+    const args = db["claude:perso-xxl"];
+    const entry = args ? { type: "stdio", command: args[0], args: args.slice(1) } : null;
+    fs.writeFileSync(${JSON.stringify(claudeConfig)}, JSON.stringify({ mcpServers: entry ? { "perso-xxl": entry } : {} }));
+  }
+};
 const key = ${JSON.stringify(name)} + ":perso-xxl";
-if (group === "mcp" && verb === "get") { if (!db[key]) process.exit(1); console.log(db[key].join(" ")); }
+if (group === "mcp" && verb === "get") { if (!db[key]) process.exit(1); console.log(JSON.stringify({ transport: { command: db[key][0], args: db[key].slice(1) } })); }
 else if (group === "mcp" && verb === "add") { const dash = rest.indexOf("--"); db[key] = rest.slice(dash + 1); save(); }
+else if (group === "mcp" && verb === "add-json") { const entry = JSON.parse(rest.at(-1)); db[key] = [entry.command, ...entry.args]; save(); }
 else if (group === "mcp" && verb === "remove") { if (!db[key]) process.exit(1); delete db[key]; save(); }
 else if (verb === "--version") console.log("stub 1.0");
 else process.exit(2);
@@ -334,9 +342,11 @@ describe("setup against a real temp HOME", () => {
 
     const dir = installDir(user.ctx);
     expect(existsSync(join(dir, "bridge", "cli.js"))).toBe(true);
-    expect(existsSync(join(dir, "shared", "protocol.js"))).toBe(true);
+    const versions = join(dir, ".perso-xxl-versions");
+    const [snapshot] = readdirSync(versions);
+    expect(existsSync(join(versions, snapshot, "shared", "protocol.js"))).toBe(true);
     expect(existsSync(join(dir, "node_modules"))).toBe(false);
-    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    const pkg = JSON.parse(readFileSync(join(versions, snapshot, "package.json"), "utf8"));
     expect(pkg.dependencies ?? {}).toEqual({});
     expect(pkg.type).toBe("module");
 
@@ -378,17 +388,18 @@ describe("setup against a real temp HOME", () => {
     const user = realUser();
     runSetup({ ctx: user.ctx });
     const dir = installDir(user.ctx);
-    writeFileSync(join(dir, "bridge", "leftover-from-old-version.js"), "old");
     writeFileSync(join(dir, "bridge", "cli.js"), "// stale");
     // an old registration (the previous npx-based one) in Claude Code
     const stateFile = join(user.root, "registrations.json");
     const regs = user.registrations();
     regs["claude:perso-xxl"] = ["npx", "-y", "github:cochon123/Perso-XXL", "mcp"];
     writeFileSync(stateFile, JSON.stringify(regs));
+    writeFileSync(join(user.home, ".claude.json"), JSON.stringify({
+      mcpServers: { "perso-xxl": { type: "stdio", command: "npx", args: regs["claude:perso-xxl"].slice(1) } },
+    }));
 
     const lines = [];
     runSetup({ ctx: user.ctx, say: (l) => lines.push(l) });
-    expect(existsSync(join(dir, "bridge", "leftover-from-old-version.js"))).toBe(false);
     expect(readFileSync(join(dir, "bridge", "cli.js"), "utf8")).toContain("Perso XXL helper");
     expect(user.registrations()["claude:perso-xxl"]).toEqual([process.execPath, installedCli(user.ctx), "mcp"]);
     expect(lines.join("\n")).toMatch(/Claude Code: registration updated/);
@@ -409,15 +420,15 @@ describe("setup against a real temp HOME", () => {
     expect(readFileSync(new URL("../bridge/cli.js", import.meta.url), "utf8")).not.toMatch(/readline|question\(/);
   });
 
-  it("uninstall removes manifests, registrations, the install dir, token and run dir, and leaves other browsers' files alone", () => {
+  it("uninstall removes manifests, registrations, the install dir, token and run dir, and leaves other browsers' files alone", async () => {
     const user = realUser();
     mkdirSync(join(user.home, ".config/google-chrome/NativeMessagingHosts"), { recursive: true });
     writeFileSync(join(user.home, ".config/google-chrome/NativeMessagingHosts/com.other.host.json"), "{}");
     runSetup({ ctx: user.ctx });
-    mkdirSync(runDir(user.ctx), { recursive: true });
+    mkdirSync(runDir(user.ctx), { recursive: true, mode: 0o700 });
     writeFileSync(tokenFile(user.ctx), "x");
     const lines = [];
-    runUninstall({ ctx: user.ctx, say: (l) => lines.push(l) });
+    expect((await runUninstall({ ctx: user.ctx, say: (l) => lines.push(l) })).errors).toEqual([]);
 
     expect(existsSync(installDir(user.ctx))).toBe(false);
     expect(existsSync(runDir(user.ctx))).toBe(false);
@@ -429,16 +440,16 @@ describe("setup against a real temp HOME", () => {
     expect(lines.join("\n")).toMatch(/Claude Code: registration removed/);
   });
 
-  it("uninstall on a machine that was never set up does nothing and does not fail", () => {
+  it("uninstall on a machine that was never set up does nothing and does not fail", async () => {
     const user = realUser();
-    expect(() => runUninstall({ ctx: user.ctx })).not.toThrow();
+    expect((await runUninstall({ ctx: user.ctx })).errors).toEqual([]);
   });
 
-  it("Windows uninstall deletes the registry keys that exist", () => {
+  it("Windows uninstall deletes the registry keys that exist", async () => {
     const io = memoryIo({
       runResults: (command, args) => (args[0] === "query" && /Edge/.test(args[1]) ? { status: 0, stdout: "", stderr: "" } : args[0] === "query" ? { status: 1, stdout: "", stderr: "" } : { status: 0, stdout: "", stderr: "" }),
     });
-    runUninstall({ ctx: win(), io });
+    await runUninstall({ ctx: win(), io });
     const deletes = io.runs.filter(([, verb]) => verb === "delete");
     expect(deletes).toEqual([["reg", ...registryDelete(`Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`)]]);
   });
@@ -470,6 +481,9 @@ describe("doctor", () => {
     const regs = user.registrations();
     regs["claude:perso-xxl"] = ["npx", "mcp"];
     writeFileSync(stateFile, JSON.stringify(regs));
+    writeFileSync(join(user.home, ".claude.json"), JSON.stringify({
+      mcpServers: { "perso-xxl": { type: "stdio", command: "npx", args: regs["claude:perso-xxl"].slice(1) } },
+    }));
     const result = runDoctor({ ctx: user.ctx, liveHosts: [] });
     expect(result.lines.some((l) => !l.ok && /Claude Code: Perso XXL is not registered/.test(l.text))).toBe(true);
   });

@@ -2,6 +2,7 @@
 // Everything with side effects goes through `io`, so tests can run any OS's layout against a fake file system
 // or a temp directory. See docs/ARCHITECTURE.md ("Install layout").
 
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
@@ -22,13 +23,17 @@ import { delimiter, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HOST_NAME, LOCAL_AGENTS } from "../shared/protocol.js";
 import { readConfig } from "./config.js";
+import { stopHosts } from "./ipc.js";
 import { resolveCommand } from "./executables.js";
 import { MANIFEST_FILE, browserTargets, hostManifest, registryAdd, registryDelete, registryQuery, windowsManifestPath } from "./native-manifest.js";
 import { configDir, configFile, defaultContext, installDir, installedCli, launcherPath, runDir, tokenFile } from "./paths.js";
 import { BRIDGE_VERSION } from "./version.js";
 
 export const SERVER_NAME = "perso-xxl";
-export const RELEASES_URL = "https://github.com/cochon123/Perso-XXL/releases/latest";
+export const RELEASES_URL = "https://github.com/cochon123/Perso-XXL/releases/tag/v1.1.0";
+const VERSIONS_DIR = ".perso-xxl-versions";
+const INSTALL_MARKER = ".perso-xxl-installed";
+const MARKER_CONTENT = "Perso XXL native messaging\n";
 const INSTALLED_ENTRIES = ["bridge", "shared", "package.json"];
 /** The directory that holds bridge/, shared/ and package.json (this file lives in bridge/). */
 export const SOURCE_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -122,22 +127,72 @@ export function launcherScript(ctx, nodePath, cliPath) {
 
 // -------------------------------------------------------------------------------------------- install steps
 
-/** Copies bridge/, shared/ and package.json into the install dir. Each entry is swapped in with a rename. */
+function writeAtomic(io, file, content, mode) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    io.writeFile(temp, content, mode);
+    io.rename(temp, file);
+  } finally {
+    io.rm(temp);
+  }
+}
+
+function snapshotId(io, p, root) {
+  const hash = createHash("sha256");
+  const visit = (entry) => {
+    const file = p.join(root, entry);
+    const contents = io.readFile(file);
+    if (contents !== null) hash.update(JSON.stringify([entry, contents]));
+    else for (const name of io.list(file).sort()) visit(p.join(entry, name));
+  };
+  for (const name of INSTALLED_ENTRIES) visit(name);
+  return hash.digest("hex");
+}
+
+/** Stage all imports together, then publish the stable entry point with one atomic rename. */
 export function installBridge(ctx, io, sourceRoot = SOURCE_ROOT) {
   const p = pathFor(ctx);
   const dir = installDir(ctx);
-  io.mkdir(dir);
-  for (const name of INSTALLED_ENTRIES) {
-    const fresh = p.join(dir, `.new-${name}`);
-    const old = p.join(dir, `.old-${name}`);
-    const target = p.join(dir, name);
-    io.rm(fresh);
-    io.rm(old);
-    io.copyTree(p.join(sourceRoot, name), fresh);
-    if (io.exists(target)) io.rename(target, old);
-    io.rename(fresh, target);
-    io.rm(old);
+  const versions = p.join(dir, VERSIONS_DIR);
+  const marker = p.join(dir, INSTALL_MARKER);
+  const fingerprint = snapshotId(io, p, sourceRoot);
+  const target = p.join(versions, fingerprint);
+  const cli = installedCli(ctx);
+  if (ctx.env.PERSO_XXL_INSTALL_DIR && io.readFile(marker) !== MARKER_CONTENT) {
+    const existingPackage = io.readFile(p.join(dir, "package.json"));
+    const existingEntry = io.readFile(cli);
+    const legacyInstall = existingPackage && existingEntry?.includes("// Perso XXL helper") &&
+      JSON.parse(existingPackage).name === SERVER_NAME;
+    const managedPaths = [versions, cli, launcherPath(ctx), p.join(dir, "extension"), p.join(dir, "native-host")];
+    if (!legacyInstall && managedPaths.some((path) => io.exists(path))) {
+      throw new Error(`A different install uses ${dir}. Choose another PERSO_XXL_INSTALL_DIR.`);
+    }
   }
+  io.mkdir(dir, 0o700);
+  if (io.readFile(marker) !== MARKER_CONTENT) writeAtomic(io, marker, MARKER_CONTENT, 0o600);
+  io.mkdir(versions, 0o700);
+  if (!io.exists(target)) {
+    const fresh = p.join(versions, randomUUID());
+    try {
+      io.mkdir(fresh, 0o700);
+      for (const name of INSTALLED_ENTRIES) io.copyTree(p.join(sourceRoot, name), p.join(fresh, name));
+      try {
+        io.rename(fresh, target);
+      } catch (error) {
+        if (!io.exists(target)) throw error;
+      }
+    } finally {
+      io.rm(fresh);
+    }
+  }
+  io.mkdir(p.dirname(cli), 0o700);
+  const entry = `// Perso XXL helper entry point.
+import("../${VERSIONS_DIR}/${fingerprint}/bridge/cli.js").catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
+`;
+  if (io.readFile(cli) !== entry) writeAtomic(io, cli, entry, 0o600);
   return dir;
 }
 
@@ -160,7 +215,8 @@ export function installExtensions(ctx, io, sourceRoot = SOURCE_ROOT) {
 export function writeLauncher(ctx, io, nodePath = process.execPath) {
   const file = launcherPath(ctx);
   io.mkdir(pathFor(ctx).dirname(file));
-  io.writeFile(file, launcherScript(ctx, nodePath, installedCli(ctx)), 0o755);
+  if (ctx.platform === "win32" && /[%!]/.test(file)) throw new Error("The Windows launcher path cannot contain % or !. Choose a different PERSO_XXL_INSTALL_DIR.");
+  writeAtomic(io, file, launcherScript(ctx, nodePath, installedCli(ctx)), 0o755);
   if (ctx.platform !== "win32") io.chmod(file, 0o755);
   return file;
 }
@@ -173,13 +229,13 @@ export function recordAgents(ctx, io, nodePath = process.execPath) {
     if (resolved) agents[name] = resolved;
   }
   io.mkdir(configDir(ctx), 0o700);
-  io.writeFile(configFile(ctx), `${JSON.stringify({ version: 1, bridgeVersion: BRIDGE_VERSION, node: nodePath, agents }, null, 2)}\n`, 0o600);
+  writeAtomic(io, configFile(ctx), `${JSON.stringify({ version: 1, bridgeVersion: BRIDGE_VERSION, node: nodePath, agents }, null, 2)}\n`, 0o600);
   return agents;
 }
 
 /** Whether `target` looks installed for this user. */
 function isDetected(target, ctx, io) {
-  if (target.detect.some((path) => io.exists(path))) return true;
+  if (target.explicit || target.detect.some((path) => io.exists(path))) return true;
   if (target.bins.some((bin) => io.which(bin, ctx))) return true;
   const apps = [...(target.apps ?? [])].flatMap((app) => ["/Applications", pathFor(ctx).join(ctx.home, "Applications")].map((dir) => pathFor(ctx).join(dir, app)));
   return apps.some((app) => io.exists(app));
@@ -211,7 +267,7 @@ export function sandboxedBrowserWarnings(ctx, io) {
  */
 export function writeManifests(ctx, io, launcher, manifestOptions) {
   const targets = browserTargets(ctx);
-  let chosen = targets.filter((t) => isDetected(t, ctx, io));
+  let chosen = ctx.platform === "win32" ? targets : targets.filter((t) => isDetected(t, ctx, io));
   const fellBack = chosen.length === 0;
   if (fellBack) chosen = targets.filter((t) => t.id === "chrome" || t.id === "firefox");
   const written = [];
@@ -221,7 +277,7 @@ export function writeManifests(ctx, io, launcher, manifestOptions) {
     if (writtenFiles.has(file)) return;
     writtenFiles.add(file);
     io.mkdir(pathFor(ctx).dirname(file));
-    io.writeFile(file, `${JSON.stringify(hostManifest(family, launcher, manifestOptions), null, 2)}\n`, 0o644);
+    writeAtomic(io, file, `${JSON.stringify(hostManifest(family, launcher, manifestOptions), null, 2)}\n`, 0o644);
   };
   for (const target of chosen) {
     if (ctx.platform === "win32") {
@@ -246,48 +302,77 @@ export function writeManifests(ctx, io, launcher, manifestOptions) {
 const AGENT_TARGETS = {
   claude: {
     label: "Claude Code",
-    get: ["mcp", "get", SERVER_NAME],
     add: (node, cli) => ["mcp", "add", "--scope", "user", SERVER_NAME, "--", node, cli, "mcp"],
-    removes: [["mcp", "remove", "--scope", "user", SERVER_NAME], ["mcp", "remove", SERVER_NAME]],
+    restore: (entry) => ["mcp", "add-json", "--scope", "user", SERVER_NAME, JSON.stringify(entry)],
+    remove: ["mcp", "remove", "--scope", "user", SERVER_NAME],
   },
   codex: {
     label: "Codex",
-    get: ["mcp", "get", SERVER_NAME],
     add: (node, cli) => ["mcp", "add", SERVER_NAME, "--", node, cli, "mcp"],
-    removes: [["mcp", "remove", SERVER_NAME]],
+    remove: ["mcp", "remove", SERVER_NAME],
   },
 };
 
-/** Registers the installed MCP server with `name`'s CLI. Returns `{ label, state: "added"|"unchanged"|"replaced"|"skipped"|"failed", detail }`. */
+function readMcp(name, ctx, io, run) {
+  if (name === "claude") {
+    // Claude's CLI get resolves local/project entries first. Read only its global entry for setup/rollback.
+    const file = pathFor(ctx).join(ctx.env.CLAUDE_CONFIG_DIR || ctx.home, ".claude.json");
+    const config = io.readFile(file);
+    return config === null ? null : JSON.parse(config).mcpServers?.[SERVER_NAME] ?? null;
+  }
+  const result = run(["mcp", "get", SERVER_NAME, "--json"]);
+  if (result.status !== 0) return null;
+  return JSON.parse(result.stdout).transport ?? null;
+}
+
+function agentCommand(name, ctx, io) {
+  const resolved = io.resolveAgent(name, ctx.env) ?? recorded(ctx, io)[name];
+  return resolved && ((args) => io.run(resolved.command, [...(resolved.args ?? []), ...args], { env: ctx.env }));
+}
+
+function matchesMcp(entry, node, cli) {
+  return entry?.command === node && JSON.stringify(entry.args) === JSON.stringify([cli, "mcp"]);
+}
+
+const commandError = (result) => (result.stderr || result.stdout || result.error?.message || `exit ${result.status}`).trim();
+
+/** Installs the global registration, leaving any local or project registration alone. */
 export function registerMcp(name, ctx, io, nodePath = process.execPath) {
   const target = AGENT_TARGETS[name];
-  const resolved = io.resolveAgent(name, ctx.env) ?? recorded(ctx, io)[name];
-  if (!resolved) return { label: target.label, state: "skipped", detail: "not found" };
-  const run = (args) => io.run(resolved.command, [...(resolved.args ?? []), ...args], { env: ctx.env });
+  const run = agentCommand(name, ctx, io);
+  if (!run) return { label: target.label, state: "skipped", detail: "not found" };
+  const failure = (detail) => ({ label: target.label, state: "failed", detail });
+  let current;
+  try {
+    current = readMcp(name, ctx, io, run);
+  } catch (error) {
+    return failure(`Could not read the user registration: ${error.message}`);
+  }
   const cli = installedCli(ctx);
-  const current = run(target.get);
-  let replaced = false;
-  if (current.status === 0) {
-    const text = `${current.stdout ?? ""}\n${current.stderr ?? ""}`;
-    if (text.includes(cli) && text.includes(nodePath)) return { label: target.label, state: "unchanged" };
-    for (const args of target.removes) run(args);
-    replaced = true;
+  if (matchesMcp(current, nodePath, cli)) return { label: target.label, state: "unchanged" };
+  if (current && name === "claude") {
+    const removed = run(target.remove);
+    if (removed.status !== 0) return failure(commandError(removed));
   }
   const added = run(target.add(nodePath, cli));
   if (added.status !== 0) {
-    return { label: target.label, state: "failed", detail: (added.stderr || added.stdout || added.error?.message || `exit ${added.status}`).trim() };
+    const restored = current && name === "claude" ? run(target.restore(current)) : null;
+    return failure(commandError(added) + (restored && restored.status !== 0 ? ` (previous registration could not be restored: ${commandError(restored)})` : ""));
   }
-  return { label: target.label, state: replaced ? "replaced" : "added" };
+  return { label: target.label, state: current ? "replaced" : "added" };
 }
 
 export function unregisterMcp(name, ctx, io) {
   const target = AGENT_TARGETS[name];
-  const resolved = io.resolveAgent(name, ctx.env) ?? recorded(ctx, io)[name];
-  if (!resolved) return { label: target.label, state: "skipped" };
-  const run = (args) => io.run(resolved.command, [...(resolved.args ?? []), ...args], { env: ctx.env });
-  if (run(target.get).status !== 0) return { label: target.label, state: "none" };
-  for (const args of target.removes) if (run(args).status === 0) return { label: target.label, state: "removed" };
-  return { label: target.label, state: "failed" };
+  const run = agentCommand(name, ctx, io);
+  if (!run) return { label: target.label, state: "skipped" };
+  try {
+    if (!readMcp(name, ctx, io, run)) return { label: target.label, state: "none" };
+    const removed = run(target.remove);
+    return { label: target.label, state: removed.status === 0 ? "removed" : "failed" };
+  } catch {
+    return { label: target.label, state: "failed" };
+  }
 }
 
 // -------------------------------------------------------------------------------------------------- setup
@@ -333,11 +418,12 @@ export function runSetup({ ctx = defaultContext(), io = createIo(), say = () => 
 
 // ----------------------------------------------------------------------------------------------- uninstall
 
-export function runUninstall({ ctx = defaultContext(), io = createIo(), say = () => {} } = {}) {
-  const result = { manifests: [], registry: [], mcp: {} };
+export async function runUninstall({ ctx = defaultContext(), io = createIo(), say = () => {} } = {}) {
+  const result = { manifests: [], registry: [], mcp: {}, errors: [] };
   for (const name of LOCAL_AGENTS) {
     const outcome = unregisterMcp(name, ctx, io);
     result.mcp[name] = outcome;
+    if (outcome.state === "failed") result.errors.push(`Could not remove the ${outcome.label} registration`);
     say(`- ${outcome.label}: ${{ removed: "registration removed", none: "was not registered", skipped: "not found, skipped", failed: "could not remove the registration" }[outcome.state]}`);
   }
   for (const target of browserTargets(ctx)) {
@@ -346,21 +432,46 @@ export function runUninstall({ ctx = defaultContext(), io = createIo(), say = ()
       if (queried.status === 0 && io.run("reg", registryDelete(target.registryKey)).status === 0) {
         result.registry.push(target.registryKey);
         say(`- Removed registry key HKCU\\${target.registryKey}`);
+      } else if (queried.status === 0) {
+        result.errors.push(`Could not remove HKCU\\${target.registryKey}`);
       }
       continue;
     }
     for (const dir of target.dir ? [target.dir] : target.dirs) {
       const file = posix.join(dir, MANIFEST_FILE);
       if (!io.exists(file)) continue;
-      io.rm(file);
-      result.manifests.push(file);
-      say(`- Removed ${file}`);
+      try {
+        io.rm(file);
+        result.manifests.push(file);
+        say(`- Removed ${file}`);
+      } catch (error) {
+        result.errors.push(`Could not remove ${file}: ${error.message}`);
+      }
     }
   }
-  const stray = [runDir(ctx), installDir(ctx), tokenFile(ctx), configFile(ctx)];
-  for (const path of stray) io.rm(path);
-  io.rmdirIfEmpty(configDir(ctx));
-  say(`- Removed ${installDir(ctx)}, the run directory and the stored token`);
+  const p = pathFor(ctx);
+  const dir = installDir(ctx);
+  const marker = p.join(dir, INSTALL_MARKER);
+  try {
+    result.errors.push(...await stopHosts(ctx));
+  } catch (error) {
+    result.errors.push(`Could not stop the browser helper: ${error.message}`);
+  }
+  if (result.errors.length) return result;
+  if (io.readFile(marker) === MARKER_CONTENT) {
+    for (const name of [VERSIONS_DIR, "extension/chrome", "extension/firefox"]) io.rm(p.join(dir, name));
+    for (const file of [installedCli(ctx), launcherPath(ctx), marker]) io.rm(file);
+    if (ctx.platform === "win32") {
+      for (const family of ["chrome", "firefox"]) io.rm(windowsManifestPath(family, ctx));
+      io.rmdirIfEmpty(p.join(dir, "native-host"));
+    }
+    for (const folder of ["bridge", "bin", "extension"]) io.rmdirIfEmpty(p.join(dir, folder));
+    for (const file of [tokenFile(ctx), configFile(ctx)]) io.rm(file);
+    if (!ctx.env.PERSO_XXL_RUN_DIR) io.rmdirIfEmpty(runDir(ctx));
+    if (!ctx.env.PERSO_XXL_CONFIG_DIR) io.rmdirIfEmpty(configDir(ctx));
+    if (!ctx.env.PERSO_XXL_INSTALL_DIR) io.rmdirIfEmpty(dir);
+    say(`- Removed the helper and its files from ${dir}`);
+  }
   return result;
 }
 
@@ -424,14 +535,16 @@ export function runDoctor({ ctx = defaultContext(), io = createIo(), liveHosts =
   if (!anyManifest) check(false, "No native host manifest found for any browser. Run setup.");
 
   for (const name of LOCAL_AGENTS) {
-    const resolved = io.resolveAgent(name, ctx.env) ?? recorded(ctx, io)[name];
-    if (!resolved) continue;
-    const got = io.run(resolved.command, [...(resolved.args ?? []), ...AGENT_TARGETS[name].get], { env: ctx.env });
-    const ok = got.status === 0 && `${got.stdout}`.includes(cli);
+    const run = agentCommand(name, ctx, io);
+    if (!run) continue;
+    let ok = false;
+    try {
+      ok = readMcp(name, ctx, io, run)?.args?.includes(cli) ?? false;
+    } catch {}
     check(ok, `${AGENT_TARGETS[name].label}: Perso XXL is ${ok ? "registered" : "not registered (or points elsewhere). Run setup."}`);
   }
 
-  for (const warning of sandboxedBrowserWarnings(ctx, io)) check(false, warning);
+  for (const warning of sandboxedBrowserWarnings(ctx, io)) check(false, `${warning} (optional)`);
 
   if (liveHosts.length) for (const host of liveHosts) check(true, `Browser connected: ${host.browser ?? "unknown"} ${host.extensionVersion ?? ""} (install ${host.installId})`.replace("  ", " "));
   else check(false, `No browser is connected. Open your browser with the Perso XXL extension installed (${RELEASES_URL}).`);
@@ -446,7 +559,7 @@ export function humanSteps(extensionsDir) {
   return [
     `1. Download the extension from ${RELEASES_URL}`,
     "   Chrome / Edge / Brave / Arc: unzip perso-xxl-chrome-*.zip, open chrome://extensions, switch on Developer mode, click Load unpacked and pick the folder.",
-    "   Firefox / Zen: install perso-xxl-firefox-*.xpi (or about:debugging -> This Firefox -> Load Temporary Add-on -> manifest.json).",
+    "   Firefox / Zen: install the signed .xpi if available. Otherwise unzip the Firefox zip and load manifest.json through about:debugging → This Firefox → Load Temporary Add-on.",
     ...(extensionsDir.length ? [`   (A built copy was also unpacked at: ${extensionsDir.join(", ")})`] : []),
     "2. Open the Perso XXL settings once and click \"Allow Perso XXL on all websites\" (Firefox asks for this separately).",
   ];
