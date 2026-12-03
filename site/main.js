@@ -57,7 +57,7 @@
       vo.observe(loop);
     }
     playBtn.addEventListener('click', function () {
-      loop.pause(); loop.hidden = true; playBtn.hidden = true;
+      loop.pause(); loop.hidden = true; playBtn.hidden = true; playBtn.parentNode.hidden = true;
       demo.preload = 'auto';
       var p = demo.play(); if (p && p.catch) p.catch(function () {});
       demo.focus();

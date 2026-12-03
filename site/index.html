@@ -83,6 +83,8 @@
               <source src="media/perso-xxl-loop.webm" type="video/webm" />
               <source src="media/perso-xxl-loop.mp4" type="video/mp4" />
             </video>
+          </div>
+          <div class="video__bar">
             <button type="button" class="video__play" id="video-play" hidden>
               <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>
               <span>Watch the full demo <small>1:28 · no sound</small></span>
@@ -309,7 +311,7 @@
             <li>There is no global "yes". Approval is per site.</li>
             <li>The window shows the exact site, what the script is meant to do, and its source code.</li>
             <li>Approved scripts run isolated from the extension and the site's own code, with common network APIs blocked.</li>
-            <li>Turn it off, disable, or delete a script and it stops running.</li>
+            <li>Switch it off or delete it and it no longer starts on that site (reload pages that are already open).</li>
           </ul>
           <p class="fine fine--left">Scripts still share the page's DOM, so read the code before you approve. Chromium also needs its own "user scripts" browser setting turned on.</p>
         </div>
