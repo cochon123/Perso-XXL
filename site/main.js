@@ -1,13 +1,21 @@
 /* Perso XXL landing page. No dependencies, no network calls. */
 (function () {
   'use strict';
-  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+  var reduce = mq.matches;
+  var reduceListeners = [];
+  var onMq = function () {
+    reduce = mq.matches;
+    reduceListeners.forEach(function (fn) { fn(reduce); });
+  };
+  if (mq.addEventListener) mq.addEventListener('change', onMq); else if (mq.addListener) mq.addListener(onMq);
+  var hasIO = 'IntersectionObserver' in window;
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
   /* Reveal on scroll */
   var rv = $$('.rv');
-  if ('IntersectionObserver' in window && !reduce) {
+  if (hasIO && !reduce) {
     var io = new IntersectionObserver(function (es) {
       es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } });
     }, { rootMargin: '0px 0px -8% 0px', threshold: 0.05 });
@@ -41,23 +49,48 @@
     });
   });
 
-  /* Video slot: a silent preview loop with a button that swaps in the full video (loaded only on demand). */
+  /* Video slot: a silent preview loop, a pause toggle, and a button that reveals the full video (loaded only on demand).
+     Without JavaScript the full player is simply visible (see styles.css). */
+  var slot = $('#video-slot');
   var demo = $('#demo-video');
   var loop = $('#loop-video');
   var playBtn = $('#video-play');
-  if (demo && loop && playBtn) {
+  var toggle = $('#loop-toggle');
+  if (slot && demo && loop && playBtn && toggle) {
+    var inView = false, full = false;
+    var choice = null; // the user's own choice for the preview: 'pause' | 'play' | null
     playBtn.hidden = false;
-    if (!reduce) {
-      var vo = new IntersectionObserver(function (es) {
-        es.forEach(function (e) {
-          if (loop.hidden) return;
-          if (e.isIntersecting) { var p = loop.play(); if (p && p.catch) p.catch(function () {}); } else { loop.pause(); }
-        });
-      }, { threshold: 0.25 });
-      vo.observe(loop);
+    toggle.hidden = false;
+    loop.removeAttribute('aria-hidden');
+    var syncLoop = function () {
+      var want = !full && inView && (choice === 'play' || (!reduce && choice !== 'pause'));
+      if (want && loop.paused) { var p = loop.play(); if (p && p.catch) p.catch(function () {}); }
+      else if (!want && !loop.paused) loop.pause();
+    };
+    var syncToggle = function () {
+      var playing = !loop.paused;
+      toggle.dataset.state = playing ? 'playing' : 'paused';
+      toggle.setAttribute('aria-label', playing ? 'Pause the preview' : 'Play the preview');
+    };
+    loop.addEventListener('play', syncToggle);
+    loop.addEventListener('pause', syncToggle);
+    syncToggle();
+    toggle.addEventListener('click', function () {
+      if (loop.paused) { choice = 'play'; inView = true; } else { choice = 'pause'; }
+      syncLoop(); syncToggle();
+    });
+    reduceListeners.push(function (on) { if (on) choice = null; syncLoop(); });
+    if (hasIO) {
+      new IntersectionObserver(function (es) {
+        inView = es[es.length - 1].isIntersecting;
+        syncLoop();
+      }, { threshold: 0.25 }).observe(loop);
     }
     playBtn.addEventListener('click', function () {
-      loop.pause(); loop.hidden = true; playBtn.hidden = true; playBtn.parentNode.hidden = true;
+      full = true;
+      loop.pause();
+      slot.classList.add('is-full');
+      playBtn.parentNode.hidden = true;
       demo.preload = 'auto';
       var p = demo.play(); if (p && p.catch) p.catch(function () {});
       demo.focus();
@@ -71,7 +104,7 @@
     var after = $('#stage-after');
     var ask = $('#ask-txt');
     var chips = $$('.demo__chips button');
-    var raf = 0, typing = 0;
+    var raf = 0, typing = 0, current = ask.textContent;
 
     var setPos = function (v) { stage.style.setProperty('--pos', v + '%'); range.value = v; };
     range.addEventListener('input', function () { cancelAnimationFrame(raf); setPos(range.value); });
@@ -91,6 +124,7 @@
     };
 
     var say = function (text) {
+      current = text;
       clearInterval(typing);
       if (reduce) { ask.textContent = text; return; }
       var i = 0; ask.textContent = '';
@@ -119,7 +153,13 @@
       });
     });
 
-    if ('IntersectionObserver' in window) {
+    reduceListeners.push(function (on) {
+      if (!on) return;
+      cancelAnimationFrame(raf); clearInterval(typing);
+      ask.textContent = current; setPos(50);
+    });
+
+    if (hasIO) {
       var so = new IntersectionObserver(function (es) {
         if (es[0].isIntersecting) { so.disconnect(); sweep(); }
       }, { threshold: 0.5 });
@@ -129,7 +169,7 @@
 
   /* Terminal: reveal line by line when visible */
   var term = $('#term');
-  if (term && !reduce && 'IntersectionObserver' in window) {
+  if (term && !reduce && hasIO) {
     var lines = $$('.l', term);
     term.classList.add('anim');
     var to = new IntersectionObserver(function (es) {

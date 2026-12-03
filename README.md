@@ -10,10 +10,12 @@ Your changes are saved per site, come back every visit, and can be turned off in
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="site/pictures/Boring_yt.webp" alt="A plain YouTube-style home page" width="420" /><br/><em>Before</em></td>
-    <td align="center" width="50%"><img src="site/pictures/One-piece_yt.webp" alt="The same page restyled with a One Piece theme" width="420" /><br/><em>After: "give YouTube a One Piece theme"</em></td>
+    <td align="center" width="50%"><img src="site/pictures/fixture-before.webp" alt="A plain demo video page" width="420" /><br/><em>Before</em></td>
+    <td align="center" width="50%"><img src="site/pictures/fixture-dark.webp" alt="The same page made dark and calm by Perso XXL" width="420" /><br/><em>After: "make this site dark and calm"</em></td>
   </tr>
 </table>
+
+<p align="center"><sub>Real screenshots of the extension changing the repo's demo page (<code>tests/e2e/fixture.html</code>).</sub></p>
 
 ---
 

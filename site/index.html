@@ -11,9 +11,7 @@
   <meta property="og:type" content="website" />
   <link rel="icon" href="perso-xxl-logo.png" type="image/png" />
   <link rel="apple-touch-icon" href="perso-xxl-logo.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Chewy&display=swap" rel="stylesheet" />
+  <link rel="preload" href="fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="styles.css" />
   <script>document.documentElement.classList.add('js');</script>
 </head>
@@ -73,16 +71,20 @@
         <h2 class="sr" id="video-h">Product video</h2>
         <figure class="video" id="video-slot">
           <div class="video__frame">
-            <!-- Full demo: 1:28, silent, 8.7 MB. Loaded only when played (preload="none"). Works without JavaScript. -->
+            <!-- Full demo: 1:28, silent, 8.7 MB. preload="none": nothing downloads until it is played. With JavaScript it stays hidden until "Watch"; without JavaScript it is simply visible. -->
             <video id="demo-video" controls playsinline preload="none" poster="media/perso-xxl-demo-poster.jpg" aria-label="Perso XXL demo video, 1 minute 28 seconds, no sound">
               <source src="media/perso-xxl-demo.mp4" type="video/mp4" />
               Your browser can't play this video. <a href="media/perso-xxl-demo.mp4">Download the MP4</a>.
             </video>
-            <!-- Silent preview loop (0.6 MB). Shown on top only when JavaScript runs. Not started for reduced-motion users. -->
+            <!-- Silent preview loop (0.6 MB), JavaScript only. -->
             <video id="loop-video" class="video__loop" muted loop playsinline preload="none" poster="media/perso-xxl-demo-poster.jpg" aria-hidden="true" tabindex="-1">
               <source src="media/perso-xxl-loop.webm" type="video/webm" />
               <source src="media/perso-xxl-loop.mp4" type="video/mp4" />
             </video>
+            <button type="button" class="video__pp" id="loop-toggle" aria-label="Pause the preview" hidden>
+              <svg class="i-pause" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+              <svg class="i-play" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>
+            </button>
           </div>
           <div class="video__bar">
             <button type="button" class="video__play" id="video-play" hidden>
@@ -91,6 +93,18 @@
             </button>
           </div>
           <figcaption class="fine">Real runs of the extension on a fictional demo site. Waiting for the model is sped up 4x and typing 1.4 to 1.8x; every sped-up part is badged in the video. The model's text is its real output.</figcaption>
+          <details class="transcript">
+            <summary>What happens in the video</summary>
+            <ol>
+              <li><b>The problem.</b> A fictional video site called Lumeo is full of clutter: a cookie wall, a popup, an ad banner and a Shorts shelf. "Don't like how a website looks? Just describe the change."</li>
+              <li><b>Way 1, the in-page chat.</b> Press Alt+Shift+P and type, in plain words: "Hide the ads, Shorts, cookie banner and the newsletter popup, and make the site dark with a pink accent." The panel reads the page, previews the change, checks a screenshot and saves it. The ads, popup and cookie bar are gone and the dark theme is on.</li>
+              <li><b>Pointing.</b> The element picker draws numbered outlines on two elements. The request "Hide every video from these channels" hides the matching videos.</li>
+              <li><b>Screenshots.</b> A pasted screenshot of the site's support chat bubble with the request "Remove this chat bubble." The assistant replies that the bubble is hidden and that the change can be toggled or removed from the Perso XXL panel.</li>
+              <li><b>Undo.</b> Every change is listed under "This page". One click turns it off and back on, and after a reload it is still there, saved for that site.</li>
+              <li><b>Way 2, your AI agent.</b> A terminal replay of a real Claude Code run next to the live browser: the agent calls Perso XXL's tools to read the page, preview and take a screenshot, then saves. The browser updates live and ends up clean. It works the same with Codex or any MCP client.</li>
+              <li><b>You stay in control.</b> Undo in one click, saved per site, nothing runs without you (AI-written JavaScript is off unless you approve a site), open source. The video ends with the agent prompt: "Set up Perso XXL from github.com/cochon123/Perso-XXL".</li>
+            </ol>
+          </details>
         </figure>
       </div>
     </section>
@@ -235,7 +249,7 @@
         <div class="split__text">
           <p class="eyebrow">Always reversible</p>
           <h2 id="undo-h">Every change has an off switch.</h2>
-          <p class="sub">Each change is saved as its own named item, scoped to the site. Toggle it, delete it, and the page goes back without a reload. The settings page lists everything per site, with export and import.</p>
+          <p class="sub">Each change is saved as its own named item, scoped to the site. Toggle it or delete it and the page goes back without a reload. (JavaScript changes, if you allow them, only stop starting; reload pages that are already open.) The settings page lists everything per site, with export and import.</p>
           <p class="sub">Try it: flip a switch or delete a change.</p>
         </div>
         <div class="mods" id="mods">
@@ -372,7 +386,7 @@
         <div class="faq rv">
           <details>
             <summary>Will my Claude or ChatGPT account get banned?</summary>
-            <p>No. Perso XXL only launches the official <code>claude</code> and <code>codex</code> programs, exactly as you would in a terminal. It never reads, copies or sends your login tokens. Usage counts toward your own plan.</p>
+            <p>Perso XXL only launches the official <code>claude</code> and <code>codex</code> programs, the same way you would in a terminal, and never reads, copies or reuses your login tokens. Usage counts toward your own plan. It can't speak for how Anthropic or OpenAI enforce their terms, so check those if you're unsure.</p>
           </details>
           <details>
             <summary>Do I need an API key?</summary>
@@ -380,7 +394,7 @@
           </details>
           <details>
             <summary>Is it on the Chrome Web Store or Firefox Add-ons?</summary>
-            <p>Not yet. On Chrome, Edge and Brave you download it from GitHub Releases and use "Load unpacked". A signed Firefox build isn't available yet, and Zen accepts the unsigned build.</p>
+            <p>Not yet. On Chrome, Edge and Brave you download it from GitHub Releases and use "Load unpacked". The Firefox build is unsigned for now, so it installs as a temporary add-on (see the install steps below).</p>
           </details>
           <details>
             <summary>What does setup actually install?</summary>
@@ -388,7 +402,7 @@
           </details>
           <details>
             <summary>What if a change breaks the page?</summary>
-            <p>Turn it off or delete it from the panel's "This page" tab. The page is restored without a reload. Everything is stored per site, and you can export it all from settings.</p>
+            <p>Turn it off or delete it from the panel's "This page" tab. CSS and declarative changes are undone without a reload. A JavaScript change you approved stops starting on that site, but pages that are already open keep it until you reload. Everything is stored per site, and you can export it all from settings.</p>
           </details>
           <details>
             <summary>Does it sync across my devices?</summary>
@@ -420,11 +434,11 @@
           </li>
           <li>
             <h3>Firefox</h3>
-            <p>The signed <code>.xpi</code> isn't available yet. For now, load the Firefox build as a temporary add-on from <code>about:debugging</code>, then allow it on all sites in its settings.</p>
+            <p>The build is unsigned. Unzip the Firefox build, open <code>about:debugging</code> → <em>This Firefox</em> → <em>Load Temporary Add-on</em>, and pick the extracted <code>manifest.json</code>. It is removed when Firefox restarts. Then allow it on all sites in its settings.</p>
           </li>
           <li>
             <h3>Zen</h3>
-            <p>Zen accepts the unsigned build. Then ask your agent to set up Perso XXL, or use the panel with your API key.</p>
+            <p>Same temporary steps as Firefox. For a permanent install on Zen, Firefox Developer Edition or Nightly, set <code>xpinstall.signatures.required</code> to <code>false</code> in <code>about:config</code>, then install the Firefox zip or <code>.xpi</code>. Then ask your agent to set up Perso XXL, or use the panel with your API key.</p>
           </li>
         </ul>
       </div>
