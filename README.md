@@ -6,7 +6,7 @@
 "Hide Shorts on YouTube." "Make Hacker News dark." "Hide every video from MrBeast."<br/>
 Your changes are saved per site, come back every visit, and can be turned off in one click.</p>
 
-<p align="center"><img src="docs/media/landing-hero.webp" alt="Perso XXL: make every app truly yours" width="860" /></p>
+<p align="center"><img src="docs/media/landing-hero.webp" alt="The Perso XXL landing page: describe a website, make it yours" width="860" /></p>
 
 <table>
   <tr>

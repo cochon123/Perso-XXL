@@ -73,18 +73,22 @@
         <h2 class="sr" id="video-h">Product video</h2>
         <figure class="video" id="video-slot">
           <div class="video__frame">
-            <!-- Shown until the video file is found. JS hides it once metadata loads. -->
-            <div class="video__fallback" id="video-fallback">
-              <div class="video__fbimgs" aria-hidden="true">
-                <img src="pictures/fixture-before.webp" alt="" width="960" height="640" loading="lazy" />
-                <img src="pictures/fixture-dark.webp" alt="" width="960" height="640" loading="lazy" />
-              </div>
-              <p class="video__fbtxt"><strong>Product video coming soon.</strong> The interactive demo just below shows the same idea.</p>
-            </div>
-            <video id="demo-video" controls muted playsinline preload="none" poster="media/perso-xxl-demo-poster.jpg" hidden aria-label="Perso XXL demo video">
+            <!-- Full demo: 1:28, silent, 8.7 MB. Loaded only when played (preload="none"). Works without JavaScript. -->
+            <video id="demo-video" controls playsinline preload="none" poster="media/perso-xxl-demo-poster.jpg" aria-label="Perso XXL demo video, 1 minute 28 seconds, no sound">
               <source src="media/perso-xxl-demo.mp4" type="video/mp4" />
+              Your browser can't play this video. <a href="media/perso-xxl-demo.mp4">Download the MP4</a>.
             </video>
+            <!-- Silent preview loop (0.6 MB). Shown on top only when JavaScript runs. Not started for reduced-motion users. -->
+            <video id="loop-video" class="video__loop" muted loop playsinline preload="none" poster="media/perso-xxl-demo-poster.jpg" aria-hidden="true" tabindex="-1">
+              <source src="media/perso-xxl-loop.webm" type="video/webm" />
+              <source src="media/perso-xxl-loop.mp4" type="video/mp4" />
+            </video>
+            <button type="button" class="video__play" id="video-play" hidden>
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>
+              <span>Watch the full demo <small>1:28 · no sound</small></span>
+            </button>
           </div>
+          <figcaption class="fine">Real runs of the extension on a fictional demo site. Waiting for the model is sped up 4x and typing 1.4 to 1.8x; every sped-up part is badged in the video. The model's text is its real output.</figcaption>
         </figure>
       </div>
     </section>
@@ -299,7 +303,7 @@
       <div class="wrap split rv">
         <div class="split__text">
           <p class="eyebrow">Optional · off by default</p>
-          <h2 id="js-h">Need real behavior? You approve every script.</h2>
+          <h2 id="js-h">AI-written JavaScript stays off unless you approve a site.</h2>
           <p class="sub">Some things CSS can't do, like changing a video's playback speed. If you turn on <em>Allow JavaScript requests</em> in settings, an agent can propose a script. Nothing runs until you say so.</p>
           <ul class="ticks">
             <li>There is no global "yes". Approval is per site.</li>

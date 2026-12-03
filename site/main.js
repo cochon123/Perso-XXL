@@ -41,21 +41,27 @@
     });
   });
 
-  /* Video slot: show the video only if the file really loads. */
-  var video = $('#demo-video');
-  var fb = $('#video-fallback');
-  if (video && fb) {
-    var show = function () { video.hidden = false; fb.hidden = true; };
-    video.addEventListener('loadedmetadata', show, { once: true });
-    var src = $('source', video);
-    if (src) src.addEventListener('error', function () { video.hidden = true; fb.hidden = false; });
-    var start = function () { video.preload = 'metadata'; video.load(); };
-    if ('IntersectionObserver' in window) {
+  /* Video slot: a silent preview loop with a button that swaps in the full video (loaded only on demand). */
+  var demo = $('#demo-video');
+  var loop = $('#loop-video');
+  var playBtn = $('#video-play');
+  if (demo && loop && playBtn) {
+    playBtn.hidden = false;
+    if (!reduce) {
       var vo = new IntersectionObserver(function (es) {
-        if (es[0].isIntersecting) { vo.disconnect(); start(); }
-      }, { rootMargin: '300px' });
-      vo.observe($('#video-slot'));
-    } else { start(); }
+        es.forEach(function (e) {
+          if (loop.hidden) return;
+          if (e.isIntersecting) { var p = loop.play(); if (p && p.catch) p.catch(function () {}); } else { loop.pause(); }
+        });
+      }, { threshold: 0.25 });
+      vo.observe(loop);
+    }
+    playBtn.addEventListener('click', function () {
+      loop.pause(); loop.hidden = true; playBtn.hidden = true;
+      demo.preload = 'auto';
+      var p = demo.play(); if (p && p.catch) p.catch(function () {});
+      demo.focus();
+    });
   }
 
   /* Before/after demo */

@@ -9,13 +9,13 @@ The demos (before/after, terminal, undo list) are scripted. The before/after pic
 - Preview: `python3 -m http.server -d site 8000`, then open http://localhost:8000
 - Deploy: copy the `site/` folder to any static host.
 
-## Product video slot
+## Product video
 
-`index.html` references `media/perso-xxl-demo.mp4` with the poster `media/perso-xxl-demo-poster.jpg`
-(the files are not part of this folder until the video exists). The video element starts hidden and a
-"coming soon" card built from the existing pictures is shown instead. `main.js` loads the video metadata when
-the slot approaches the viewport and swaps in the player only if the file really loads. If the file is missing
-or fails, the card stays. To publish the video, add the two files to `site/media/`.
+`media/` holds the product video (silent, 1:28, 1080p, 8.7 MB) with its poster, and a 14.5 s preview loop (webm and mp4, about 0.6 MB each).
+The full video has `preload="none"`, so nothing heavy downloads until someone plays it. With JavaScript, the loop plays silently
+in the video frame (paused off screen, and not started at all with `prefers-reduced-motion`, which shows the poster instead) and
+the "Watch the full demo" button swaps in the full player. Without JavaScript the full player with controls is shown.
+The video was recorded from real extension and model runs; waits and typing are sped up and badged in the video.
 
 ## Optional JavaScript section
 
