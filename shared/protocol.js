@@ -47,7 +47,12 @@ export const MSG = Object.freeze({
  * Optional abilities a bridge announces in its hello (`features`). A bridge from before a feature existed does not
  * list it, so the extension never sends it something it would silently drop.
  */
-export const FEATURES = Object.freeze({ IMAGES: "images" });
-export const BRIDGE_FEATURES = Object.freeze([FEATURES.IMAGES]);
+export const FEATURES = Object.freeze({
+  IMAGES: "images",
+  /** The helper forwards `cancel_call`, so a cancelled MCP request can close a pending script approval. */
+  CANCEL: "cancel",
+});
+export const BRIDGE_FEATURES = Object.freeze([FEATURES.IMAGES, FEATURES.CANCEL]);
+export const UPDATE_HELPER_HELP = "The Perso XXL helper on this computer is out of date and cannot cancel JavaScript requests. Update it: run \"npx -y github:cochon123/Perso-XXL setup\" again, then restart the browser.";
 
 export const LOCAL_AGENTS = ["claude", "codex"];

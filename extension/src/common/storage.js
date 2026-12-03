@@ -40,12 +40,22 @@ export function createStore({
     queue = run.catch(() => {});
     return run;
   };
-  const readAll = async () => (await area.get(MODIFICATIONS))[MODIFICATIONS] ?? {};
+  // What the browser's registered scripts are built from: any change to it needs a registration sync.
+  const scriptSignature = (all) =>
+    JSON.stringify(Object.entries(all).filter(([, mod]) => typeof mod?.javascript === "string").map(([id, mod]) => [id, mod.enabled, mod.javascript, mod.scope?.origin]));
+  const signatures = new WeakMap();
+  const readAll = async () => {
+    const all = (await area.get(MODIFICATIONS))[MODIFICATIONS] ?? {};
+    signatures.set(all, scriptSignature(all));
+    return all;
+  };
   // `afterWrite` (the background keeps browser script registrations in step with storage) is awaited inside the
-  // same exclusive section, so a write only reports success once the registrations agree with it.
+  // same exclusive section, but only for writes that change which scripts should be registered: a CSS save must
+  // never fail, or be retried into a duplicate, because of a script problem. `afterWrite` reports its own failures.
   const writeAll = async (all) => {
+    const touchesScripts = scriptSignature(all) !== signatures.get(all);
     await area.set({ [MODIFICATIONS]: all });
-    await afterWrite?.();
+    if (touchesScripts) await afterWrite?.();
   };
 
   /** Validate and write one modification; `all` is mutated. Returns `{ok, value, warnings}` or `{ok:false, errors}`. */
@@ -107,9 +117,10 @@ export function createStore({
     /**
      * Called by the background only after validating the site and obtaining approval. `id` (omitted for a new
      * script) must name an existing JavaScript modification of the same origin; that is checked here, inside the
-     * write, so nothing can change between the check and the write.
+     * write, so nothing can change between the check and the write. `precommit` runs inside the write too, just
+     * before it, and throws to refuse.
      */
-    saveScript(script, id) {
+    saveScript(script, id, { precommit } = {}) {
       return exclusive(async () => {
         const all = await readAll();
         let previous = null;
@@ -119,6 +130,9 @@ export function createStore({
             throw new Error("The saved JavaScript change was removed or changed before approval.");
           }
         }
+        // Last chance to back out (cancellation, the tab left the site). The check is synchronous at its end and
+        // the write starts right after it: that is the point of no return.
+        await precommit?.();
         let newId = id;
         if (id === undefined) do newId = newModificationId(); while (Object.hasOwn(all, newId));
         const value = {

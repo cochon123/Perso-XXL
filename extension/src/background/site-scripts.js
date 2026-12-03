@@ -7,7 +7,8 @@ export const SCRIPT_SETTINGS_PAGE = "options/options.html";
 const SETTINGS_KEY = "javascriptPermissions";
 const APPROVAL_MS = 50_000;
 const MAX_SCRIPT_CHARS = 20_000;
-const WORLD = "perso-xxl";
+const WORLD_PREFIX = "perso-xxl-";
+const SYNC_KEY = "javascriptSync";
 const WORLD_CSP = "default-src 'none'; connect-src 'none'; script-src 'none'";
 const REGISTRATION_PREFIX = "pxxl-script-";
 const DECISIONS = new Set(["once", "always", "deny", "never"]);
@@ -125,20 +126,62 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
       return current;
     });
 
+  // Whether the browser's registrations may still differ from storage (a removal or update that failed). Kept in
+  // storage so a restarted background keeps retrying, and shown to the user until it is repaired.
+  let failure;
+  async function loadFailure() {
+    if (failure === undefined) {
+      const stored = (await area.get(SYNC_KEY))[SYNC_KEY];
+      failure = stored?.pending ? stored : null;
+    }
+    return failure;
+  }
+  async function setFailure(next) {
+    if (JSON.stringify(await loadFailure()) === JSON.stringify(next)) return;
+    failure = next;
+    await area.set({ [SYNC_KEY]: next ?? { pending: false } });
+  }
+
   /**
    * Makes the browser's registered user scripts match storage: one registration per enabled JavaScript change
-   * (only while JavaScript is on), none for anything else. Awaited by every store write, so "disabled" or
-   * "deleted" means the script will not start on the next load. A script already running keeps running.
+   * (only while JavaScript is on), each in a world of its own, none for anything else. Store writes that change
+   * the scripts await it, so "disabled" or "deleted" is true in the browser before they report success.
+   *
+   * It never rejects: when the browser refuses (for example Chrome's "Allow user scripts" is off, which rejects
+   * `getScripts`), the failure is persisted as pending, shown to the user and retried by `retry()`. A registration
+   * that could not be removed stays live until then. Resolves `{ ok, message }`.
    */
   function sync() {
-    const run = syncing.then(reconcile);
-    syncing = run.catch(() => {});
+    const run = syncing.then(async () => {
+      try {
+        if (await reconcile()) await setFailure(null);
+        return { ok: true };
+      } catch (error) {
+        const message = error?.message ?? String(error);
+        console.warn("Perso XXL could not update user scripts:", message);
+        await setFailure({ pending: true, message }).catch(() => {});
+        return { ok: false, message };
+      }
+    });
+    syncing = run;
     return run;
   }
 
+  /** Runs `sync` only when an earlier one failed. Called on every background wake-up and page load. */
+  async function retry() {
+    return (await loadFailure()) ? sync() : { ok: true };
+  }
+
+  /** The pending failure to show the user, or null. */
+  async function syncStatus() {
+    const pending = await loadFailure();
+    return pending ? { pending: true, message: pending.message } : { pending: false };
+  }
+
+  /** Returns false when the browser offers no user scripts API (nothing to reconcile), true when reconciled. */
   async function reconcile() {
     const userScripts = api();
-    if (!userScripts) return;
+    if (!userScripts) return false;
     const config = await settings();
     const wanted = new Map();
     if (config.enabled) {
@@ -154,7 +197,7 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
             runAt: "document_idle",
             allFrames: false,
             world: "USER_SCRIPT",
-            worldId: WORLD,
+            worldId: WORLD_PREFIX + mod.id,
           });
         } catch (error) {
           console.warn(`Perso XXL will not run "${mod.title}":`, error.message);
@@ -167,20 +210,33 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
     const attempt = async (task) => {
       try {
         await task();
+        return true;
       } catch (error) {
         failures.push(error);
+        return false;
       }
     };
-    // Removals first: the guarantee that matters is that nothing disabled or deleted starts again.
+    // Removals first: the guarantee that matters is that nothing disabled or deleted starts again. They never
+    // wait for, or depend on, anything that adds code.
     if (stale.length) await attempt(() => userScripts.unregister({ ids: stale }));
-    if (wanted.size) {
-      await attempt(() => userScripts.configureWorld({ worldId: WORLD, csp: WORLD_CSP, messaging: false }));
-      const fresh = [...wanted.values()].filter((script) => !existing.has(script.id));
-      const changed = [...wanted.values()].filter((script) => existing.has(script.id));
-      if (changed.length) await attempt(() => userScripts.update(changed));
-      if (fresh.length) await attempt(() => userScripts.register(fresh));
+    // Code is only added or changed in a world that was configured successfully (messaging off, restrictive CSP).
+    const ready = [];
+    for (const script of wanted.values()) {
+      if (await attempt(() => userScripts.configureWorld({ worldId: script.worldId, csp: WORLD_CSP, messaging: false }))) ready.push(script);
     }
-    if (failures.length) throw new Error(`Could not update the browser's user scripts: ${failures[0].message}`);
+    const changed = ready.filter((script) => existing.has(script.id));
+    const fresh = ready.filter((script) => !existing.has(script.id));
+    if (changed.length) await attempt(() => userScripts.update(changed));
+    if (fresh.length) await attempt(() => userScripts.register(fresh));
+    // Worlds nothing uses any more: best effort, harmless if it fails.
+    try {
+      const inUse = new Set([...wanted.values()].map((script) => script.worldId));
+      for (const { worldId } of (await userScripts.getWorldConfigurations?.()) ?? []) {
+        if (worldId?.startsWith(WORLD_PREFIX) && !inUse.has(worldId)) await userScripts.resetWorldConfiguration(worldId);
+      }
+    } catch {}
+    if (failures.length) throw new Error(`The browser did not accept the change to user scripts: ${failures[0].message}`);
+    return true;
   }
 
   const belongsToOptions = (sender) =>
@@ -199,12 +255,12 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
         break;
       case "status":
         // The browser's own switch for user scripts may have changed since the last write.
-        await exclusive(sync).catch(() => {});
+        await exclusive(sync);
         break;
       default:
         throw new Error("Unknown script setting.");
     }
-    return { ...(await settings()), available: Boolean(api()) };
+    return { ...(await settings()), available: Boolean(api()), sync: await syncStatus() };
   }
 
   /**
@@ -289,15 +345,23 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
         if (decision === "never") await updateSettings((current) => { current.sites[origin] = "never"; });
       }
       if (decision === "never" || decision === "deny" || signal?.aborted) throw new Error("JavaScript was not approved.");
-      const current = await browser.tabs.get(tab.id).catch(() => null);
-      if (siteOf(current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
       // Commit in the queue that serializes policy changes: recheck everything, write the script, then the policy.
       return await exclusive(async () => {
-        const latest = await settings();
-        if (!latest.enabled || latest.sites[origin] === "never" || signal?.aborted || !api() ||
-            (policy === "always" && latest.sites[origin] !== "always")) throw new Error("JavaScript permission changed. Ask again.");
-        const saved = await store.saveScript(script, id);
-        if (decision === "always" && latest.sites[origin] === undefined) {
+        const stillAllowed = (latest) =>
+          latest.enabled && latest.sites[origin] !== "never" && !signal?.aborted && api() &&
+          !(policy === "always" && latest.sites[origin] !== "always");
+        if (!stillAllowed(await settings())) throw new Error("JavaScript permission changed. Ask again.");
+        // Runs inside the storage write, right before it. Everything it awaits comes first and everything it
+        // checks is synchronous at the end, so nothing can interleave between its last check and the write
+        // starting: that is the point of no return. A cancellation arriving later cannot stop the save.
+        const precommit = async () => {
+          const current = await browser.tabs.get(tab.id).catch(() => null);
+          const latest = await settings();
+          if (!stillAllowed(latest)) throw new Error("JavaScript permission changed. Ask again.");
+          if (siteOf(current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
+        };
+        const saved = await store.saveScript(script, id, { precommit });
+        if (decision === "always") {
           await writeSettings((stored) => { if (stored.sites[origin] === undefined) stored.sites[origin] = "always"; });
         }
         return saved;
@@ -307,5 +371,5 @@ export function createSiteScripts({ browser, store, area = browser.storage.local
     }
   }
 
-  return { save, sync, settingsMessage, approvalMessage };
+  return { save, sync, retry, syncStatus, settingsMessage, approvalMessage };
 }

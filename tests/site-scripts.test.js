@@ -17,26 +17,43 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-/** A userScripts API that keeps registrations in memory and fails like the real one on misuse. */
+/**
+ * A userScripts API that keeps registrations in memory and fails like the real one on misuse. While `state.off`
+ * is set it behaves like Chrome with "Allow user scripts" switched off: the methods exist but reject.
+ */
 function fakeUserScripts() {
   const registered = new Map();
+  const worlds = new Map();
+  const state = { off: false };
+  const guard = (fn) => vi.fn(async (...args) => {
+    if (state.off) throw new Error("The extension does not have permission to use user scripts.");
+    return fn(...args);
+  });
   return {
     registered,
-    configureWorld: vi.fn(async () => {}),
-    getScripts: vi.fn(async () => structuredClone([...registered.values()])),
-    register: vi.fn(async (scripts) => {
+    worlds,
+    state,
+    configureWorld: guard(async (properties) => {
+      worlds.set(properties.worldId, structuredClone(properties));
+    }),
+    getWorldConfigurations: guard(async () => structuredClone([...worlds.values()])),
+    resetWorldConfiguration: guard(async (worldId) => {
+      worlds.delete(worldId);
+    }),
+    getScripts: guard(async () => structuredClone([...registered.values()])),
+    register: guard(async (scripts) => {
       for (const script of scripts) {
         if (registered.has(script.id)) throw new Error(`Duplicate script ID '${script.id}'`);
       }
       for (const script of scripts) registered.set(script.id, structuredClone(script));
     }),
-    update: vi.fn(async (scripts) => {
+    update: guard(async (scripts) => {
       for (const script of scripts) {
         if (!registered.has(script.id)) throw new Error(`Script ID '${script.id}' does not exist`);
       }
       for (const script of scripts) registered.set(script.id, { ...registered.get(script.id), ...structuredClone(script) });
     }),
-    unregister: vi.fn(async ({ ids }) => {
+    unregister: guard(async ({ ids }) => {
       for (const id of ids) registered.delete(id);
     }),
   };
@@ -188,7 +205,7 @@ describe("JavaScript approval", () => {
 
   it("does not write a one-time approval after the toggle was turned off", async () => {
     const gate = deferred();
-    const { browser, store, propose, configure, choose } = setup();
+    const { browser, data, store, propose, configure, choose } = setup();
     await configure();
     browser.tabs.get.mockImplementation(async (id) => {
       await gate.promise;
@@ -196,9 +213,9 @@ describe("JavaScript approval", () => {
     });
     const pending = propose();
     await choose("once");
-    const off = configure({ action: "enable", enabled: false });
+    // Turned off while the commit is already inside the storage write (the settings queue is held by the commit).
+    data.javascriptPermissions = { enabled: false, sites: {} };
     gate.resolve();
-    await off;
     await expect(pending).rejects.toThrow(/permission changed|turned off/);
     expect(await store.list()).toEqual([]);
   });
@@ -310,13 +327,13 @@ describe("registered user scripts", () => {
     expect(scopeMatches(mod.scope, SECOND)).toBe(false);
     expect(ids()).toEqual([PREFIX + mod.id]);
     expect(browser.userScripts.configureWorld).toHaveBeenCalledWith(
-      expect.objectContaining({ worldId: "perso-xxl", messaging: false, csp: expect.stringContaining("connect-src 'none'") }),
+      expect.objectContaining({ worldId: `perso-xxl-${mod.id}`, messaging: false, csp: expect.stringContaining("connect-src 'none'") }),
     );
     const registration = browser.userScripts.registered.get(PREFIX + mod.id);
     expect(registration).toMatchObject({
       matches: ["https://example.test/*"],
       world: "USER_SCRIPT",
-      worldId: "perso-xxl",
+      worldId: `perso-xxl-${mod.id}`,
       runAt: "document_idle",
       allFrames: false,
     });
@@ -401,20 +418,174 @@ describe("registered user scripts", () => {
     const { browser, service, configure } = setup();
     await configure();
     browser.userScripts = undefined;
-    await expect(service.sync()).resolves.toBeUndefined();
-  });
-
-  it("does not report success when the browser refuses to unregister", async () => {
-    const { browser, configure, install, store } = setup();
-    await configure();
-    const mod = await install();
-    browser.userScripts.unregister.mockRejectedValueOnce(new Error("boom"));
-    await expect(store.setEnabled(mod.id, false)).rejects.toThrow(/user scripts.*boom/);
+    await expect(service.sync()).resolves.toEqual({ ok: true });
   });
 
   it("does not use document-by-document injection", () => {
     const { browser, service } = setup();
     expect(browser.userScripts.execute).toBeUndefined();
     expect(service.runForDocument).toBeUndefined();
+  });
+});
+
+describe("revocation that the browser refuses", () => {
+  /** Chrome with "Allow user scripts" off: the API exists but every call rejects. */
+  async function offScenario() {
+    const t = setup();
+    await t.configure();
+    const mod = await t.install();
+    expect(t.ids()).toEqual([PREFIX + mod.id]);
+    t.browser.userScripts.state.off = true;
+    return { ...t, mod };
+  }
+
+  it("keeps the failure pending, reports the write as done, and repairs it once the browser allows it again", async () => {
+    const { browser, ids, store, service, mod, data, configure } = await offScenario();
+    await expect(store.setEnabled(mod.id, false)).resolves.toMatchObject({ enabled: false });
+    expect(ids()).toEqual([PREFIX + mod.id]); // the old registration is still live
+    expect(await service.syncStatus()).toMatchObject({ pending: true, message: expect.stringMatching(/permission/) });
+    expect(data.javascriptSync.pending).toBe(true);
+    expect((await configure({ action: "status" })).sync.pending).toBe(true);
+    await service.retry();
+    expect(ids()).toEqual([PREFIX + mod.id]);
+    browser.userScripts.state.off = false; // the user flips the browser switch back on; nothing wakes us except a retry
+    expect(await service.retry()).toEqual({ ok: true });
+    expect(ids()).toEqual([]);
+    expect(await service.syncStatus()).toEqual({ pending: false });
+    expect(data.javascriptSync).toEqual({ pending: false });
+  });
+
+  it("retries after a restart because the failure is persisted, and only when something is pending", async () => {
+    const { browser, store, mod, data } = await offScenario();
+    await store.remove(mod.id);
+    expect(data.javascriptSync.pending).toBe(true);
+    browser.userScripts.state.off = false;
+    const calls = browser.userScripts.getScripts.mock.calls.length;
+    const restarted = createSiteScripts({ browser, store });
+    await restarted.retry();
+    expect(browser.userScripts.registered.size).toBe(0);
+    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls + 1);
+    await restarted.retry();
+    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls + 1);
+  });
+
+  it("repairs an earlier failed revocation in the same pass that registers new scripts", async () => {
+    const { browser, ids, store, service, mod, install } = await offScenario();
+    await store.setEnabled(mod.id, false);
+    browser.userScripts.state.off = false;
+    const other = await install({ title: "Other" });
+    expect(ids()).toEqual([PREFIX + other.id]);
+    expect((await service.syncStatus()).pending).toBe(false);
+  });
+
+  it("does not make an unrelated CSS write fail, and does not even touch registrations for it", async () => {
+    const { browser, store } = await offScenario();
+    const calls = browser.userScripts.getScripts.mock.calls.length;
+    const saved = await store.save({ title: "Dark", scope: { host: "example.test" }, css: "body{color:red!important}" });
+    expect(saved.ok).toBe(true);
+    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls);
+  });
+
+  it("tells the agent when a saved script could not be registered yet", async () => {
+    const { browser, service, store, configure } = setup();
+    await configure();
+    browser.userScripts.state.off = true;
+    const dispatcher = createDispatcher({ browser, store, scripts: service, delay: async () => {} });
+    const call = dispatcher.run("save_javascript", { tabId: 1, ...input }, {});
+    await vi.waitFor(() => expect(browser.windows.create).toHaveBeenCalled());
+    const [{ url }] = browser.windows.create.mock.calls.at(-1);
+    service.approvalMessage({ action: "decide", decision: "once" }, { id: browser.runtime.id, url, frameId: 0, tab: { windowId: 2 } });
+    const result = await call;
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toMatch(/Saved .* will retry/);
+    expect(await store.list()).toHaveLength(1);
+  });
+
+  it("never adds or changes code in a world that failed to configure, but still removes", async () => {
+    const { browser, ids, store, install, configure } = setup();
+    await configure();
+    const gone = await install({ title: "Gone" });
+    await store.setEnabled(gone.id, false);
+    expect(ids()).toEqual([]);
+    const keep = await install({ title: "Keep" });
+    expect(ids()).toEqual([PREFIX + keep.id]);
+    // From now on configuring a world fails: an edit must not be applied, a revocation still must.
+    browser.userScripts.configureWorld.mockRejectedValue(new Error("no world"));
+    const edit = validateScript({ ...input, title: "Keep", javascript: "globalThis.edited = 1;" }, FIRST);
+    await store.saveScript(edit, keep.id);
+    expect(browser.userScripts.registered.get(PREFIX + keep.id).js[0].code).not.toContain("edited");
+    expect(browser.userScripts.update).not.toHaveBeenCalled();
+    const fresh = await install({ title: "Fresh" });
+    expect(browser.userScripts.registered.has(PREFIX + fresh.id)).toBe(false);
+    expect((await configure({ action: "status" })).sync.pending).toBe(true);
+    await store.setEnabled(keep.id, false);
+    expect(ids()).toEqual([]);
+  });
+});
+
+describe("one world per script", () => {
+  it("registers every script in its own configured world and frees the world with the script", async () => {
+    const { browser, configure, install, store } = setup();
+    await configure();
+    const a = await install({ title: "A" });
+    const b = await install({ title: "B", javascript: "globalThis.other = 1;" });
+    const worlds = [...browser.userScripts.registered.values()].map((script) => script.worldId);
+    expect(new Set(worlds).size).toBe(2);
+    expect(worlds.every((world) => world.length < 256 && !world.startsWith("_"))).toBe(true);
+    expect([...browser.userScripts.worlds.keys()].sort()).toEqual([`perso-xxl-${a.id}`, `perso-xxl-${b.id}`].sort());
+    for (const world of browser.userScripts.worlds.values()) expect(world).toMatchObject({ messaging: false, csp: expect.stringContaining("script-src 'none'") });
+    await store.remove(a.id);
+    expect([...browser.userScripts.worlds.keys()]).toEqual([`perso-xxl-${b.id}`]);
+  });
+});
+
+describe("saved entries with malformed ids", () => {
+  it("are skipped by registration but can still be deleted from the dashboard", async () => {
+    const { browser, configure, data, store, ids } = setup();
+    await configure();
+    data.modifications = {
+      "bad id": { id: "bad id", title: "Legacy", request: "x", enabled: true, javascript: CODE, scope: { host: "example.test", origin: FIRST }, createdAt: 1 },
+    };
+    await store.setEnabled("bad id", true);
+    expect(ids()).toEqual([]);
+    expect(browser.userScripts.register).not.toHaveBeenCalled();
+    expect((await store.remove("bad id")).title).toBe("Legacy");
+    expect(await store.list()).toEqual([]);
+  });
+});
+
+describe("the last check before saving", () => {
+  it("rechecks cancellation inside the storage write", async () => {
+    const gate = deferred();
+    const { browser, store, propose, configure, choose } = setup();
+    await configure();
+    // The tab lookup runs inside the storage write: the commit waits there.
+    browser.tabs.get.mockImplementation(async (id) => {
+      await gate.promise;
+      return { id, url: FIRST };
+    });
+    const abort = new AbortController();
+    const saving = propose({ signal: abort.signal });
+    await choose("once");
+    await vi.waitFor(() => expect(browser.tabs.get).toHaveBeenCalled());
+    abort.abort();
+    gate.resolve();
+    await expect(saving).rejects.toThrow(/permission changed|not approved/);
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("rechecks the tab's origin inside the storage write", async () => {
+    const gate = deferred();
+    const { browser, store, propose, configure, choose } = setup();
+    await configure();
+    browser.tabs.get.mockImplementation(async (id) => {
+      await gate.promise;
+      return { id, url: SECOND };
+    });
+    const saving = propose();
+    await choose("once");
+    gate.resolve();
+    await expect(saving).rejects.toThrow(/left this site/);
+    expect(await store.list()).toEqual([]);
   });
 });

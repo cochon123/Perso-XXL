@@ -698,10 +698,10 @@ describe("native client", () => {
     });
     return { client, runtime, ports, area, dispatcher, timers };
   };
-  const connected = async (agents = ["claude"], options) => {
+  const connected = async (agents = ["claude"], options, features) => {
     const t = setup(options);
     await t.client.connect();
-    t.ports[0].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: "9", agents });
+    t.ports[0].receive({ type: MSG.HELLO, protocol: PROTOCOL_VERSION, hostVersion: "9", agents, ...(features && { features }) });
     return t;
   };
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -736,8 +736,18 @@ describe("native client", () => {
     expect(ports[0].sent.filter((m) => m.type === MSG.RESULT).map((m) => m.id)).toEqual(["1", "2"]);
   });
 
+  it("refuses to open a script approval over a helper that cannot forward cancellation", async () => {
+    const { ports, dispatcher } = await connected(["claude"], undefined, ["images"]);
+    ports[0].receive({ type: MSG.CALL, id: "7", tool: "save_javascript", args: {} });
+    await tick();
+    expect(dispatcher.run).not.toHaveBeenCalled();
+    const reply = ports[0].sent.find((m) => m.type === MSG.RESULT && m.id === "7");
+    expect(reply.result.isError).toBe(true);
+    expect(reply.result.content[0].text).toMatch(/out of date.*setup/s);
+  });
+
   it("aborts a pending save_javascript call when the helper cancels it", async () => {
-    const { ports, dispatcher } = await connected();
+    const { ports, dispatcher } = await connected(["claude"], undefined, ["cancel"]);
     let signal;
     dispatcher.run.mockImplementation((_tool, _args, options) => {
       signal = options.signal;

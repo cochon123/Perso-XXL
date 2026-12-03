@@ -62,7 +62,9 @@ chrome.commands.onCommand.addListener(async (command) => {
 });
 
 // Registered user scripts live in the browser: check them against storage whenever the background starts.
-const reconcileScripts = () => scripts.sync().catch((error) => console.warn("Perso XXL could not update user scripts:", error.message));
+const reconcileScripts = () => scripts.sync();
+// While an earlier update of the browser's user scripts failed, try again whenever the background has a reason to run.
+const retryScripts = () => scripts.retry().catch(() => {});
 
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   reconcileScripts();
@@ -74,10 +76,17 @@ chrome.alarms.get(RECONNECT_ALARM).then((alarm) => {
   if (!alarm) chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: RECONNECT_PERIOD_MINUTES });
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === RECONNECT_ALARM) helper.ensureConnected();
+  if (alarm.name === RECONNECT_ALARM) {
+    helper.ensureConnected();
+    retryScripts();
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => history.clear(tabId));
+chrome.tabs.onActivated.addListener(retryScripts);
+chrome.tabs.onUpdated.addListener((_tabId, change) => {
+  if (change.status === "complete") retryScripts();
+});
 
 const helperStatus = () => ({ helper: helper.status() });
 
@@ -96,6 +105,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }),
       );
       return true;
+    case RPC.PAGE_LOADED:
+      if (sender.id === chrome.runtime.id && sender.tab) retryScripts();
+      return false;
     case RPC.SCRIPT_SETTINGS:
     case RPC.SCRIPT_APPROVAL:
       Promise.resolve().then(() =>

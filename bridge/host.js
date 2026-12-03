@@ -224,6 +224,7 @@ export class NativeHost extends EventEmitter {
     client.expected = null;
     sendJson(client.socket, {
       type: MSG.WELCOME,
+      features: BRIDGE_FEATURES,
       protocol: PROTOCOL_VERSION,
       hostVersion: BRIDGE_VERSION,
       pid: this.pid,

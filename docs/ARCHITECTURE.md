@@ -221,25 +221,43 @@ import paths cannot create an approved script. Only the user can enable a disabl
 Approved scripts are not injected by the extension page by page. `site-scripts.js` keeps one browser-registered
 user script per enabled JavaScript change (`userScripts.register` / `update` / `unregister`, id `pxxl-script-<modification id>`):
 `matches` is the approved origin only (scheme + host, plus the port on Chrome; Firefox cannot match a port in a pattern, so
-there the origin check inside the source is what excludes other ports), `world: "USER_SCRIPT"`, `worldId: "perso-xxl"`,
-`runAt: "document_idle"`, top frame only. The browser starts it natively in every matching document, once per load.
-The source is parsed as a standalone program (a leading `#!` is rejected) and the wrapped result is parsed too before the
-approval opens, then wrapped in an origin check and a function scope. The world (`configureWorld`) disables extension
-messaging and sets a restrictive CSP; local restrictions on common network APIs limit direct requests from the script's
-environment. Scripts can still read and alter the page DOM, which can cause the page itself to make requests.
+there the origin check inside the source is what excludes other ports), `world: "USER_SCRIPT"`, `runAt: "document_idle"`,
+top frame only. The browser starts it natively in every matching document, once per load.
+
+Every script gets a world of its own (`worldId: "perso-xxl-<modification id>"`, configured with `configureWorld`: messaging
+off, restrictive CSP). Both Chrome and Firefox allow world ids up to 256 characters with no documented limit on how many
+there are. Separate worlds mean one approved script cannot change the globals another one's origin check reads (the origin
+check is the first thing in each script, and on Firefox it is the only thing that keeps other ports out). A world is reset
+(`resetWorldConfiguration`) when its script goes away. The source is parsed as a standalone program (a leading `#!` is
+rejected) and the wrapped result is parsed too before the approval opens. Local restrictions on common network APIs limit
+direct requests from the script's environment. Scripts can still read and alter the page DOM, which can cause the page
+itself to make requests.
 
 `sync()` is the one serialized function that brings registrations in line with storage: it unregisters orphans, disabled
-and deleted scripts (and everything while JavaScript is off) and registers or updates the rest. The store awaits it inside
-every write to `modifications`, and settings changes await it too, so "disabled" or "deleted" is true in the browser
-before the call reports success. It also runs when the background starts (worker start, install, browser startup).
-The approval prompt keeps its single slot until the script and policy are committed; policy changes and that commit
-share one queue, and the commit rechecks the toggle, the site policy and cancellation (an older approval never
-overwrites a newer "decline"). An MCP `notifications/cancelled` reaches the browser as `cancel_call` and denies a
-pending approval.
+and deleted scripts (and everything while JavaScript is off) and registers or updates the rest. Removals never depend on
+adding code, and code is only added or changed in a world that `configureWorld` accepted. The store awaits `sync()` inside
+a write only when that write changes which scripts should be registered, so a CSS save never fails (or gets retried into a
+duplicate) because of a script problem. `sync()` itself never rejects: when the browser refuses (for example Chrome's
+"Allow user scripts" switch is off and `getScripts()` rejects) the failure is saved as `javascriptSync: {pending: true}`
+in `chrome.storage.local`, shown in the panel's "This page" tab and the settings page, and retried on every background
+wake-up: startup, the 30 s reconnect alarm, tab activation and load-complete events, a content script reporting a page
+load, and the settings page's status check. A save from an agent tells the agent when registration is still pending.
 
-Cutoff: turning scripts off, disabling or deleting a change means it will not start on the next load. A script
-already running on an open page keeps running until that page is reloaded. Saving an approved script also takes
-effect on the next load.
+Residual window: while the browser refuses, a registration that could not be removed stays live inside the browser.
+Nothing inside the user script world can safely check "am I still current" (messaging is off and the page could forge any
+signal the script could read), so there is no gate. After the browser switch comes back on, the first page load can still
+run the old code before a retry repairs it; later loads cannot. Turning a script off, deleting it or turning JavaScript
+off means it will not start on the next load once reconciliation succeeded. A script already running on an open page
+keeps running until that page is reloaded. Saving an approved script also takes effect on the next load. Saved entries
+with a malformed id (from an older version) are never registered but can still be deleted from the settings page.
+
+The approval prompt keeps its single slot until the script and policy are committed; policy changes and that commit
+share one queue. The commit rechecks the toggle, the site policy, cancellation and the tab's current origin inside the
+storage write, immediately before it (`saveScript`'s `precommit`). That is the point of no return: a cancellation that
+arrives after it cannot undo the save, and the result is simply dropped. An MCP `notifications/cancelled` reaches the
+browser as `cancel_call` and denies a pending approval. Helpers announce this ability as the `cancel` feature: the MCP
+side refuses `save_javascript` through a helper that does not announce it (the user must run setup again), and the
+extension refuses to open an approval for a call that arrives over such a helper.
 
 ## Transport: native messaging (`shared/protocol.js`, `bridge/`)
 

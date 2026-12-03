@@ -178,6 +178,7 @@ describe("native host", () => {
     const { socket, welcome } = await connectToHost(endpoint, { token: user.token, onMessage: (m) => messages.push(m) });
     cleanups.push(() => socket.destroy());
     expect(welcome).toMatchObject({ installId: INSTALL_A, browser: "chrome", extensionVersion: "1.0.0" });
+    expect(welcome.features).toContain("cancel");
     socket.write(`${JSON.stringify({ type: MSG.CALL, id: "c1", tool: "list_tabs", args: { x: 1 } })}\n`);
     await until(() => messages.length);
     expect(messages[0]).toEqual({ type: MSG.RESULT, id: "c1", result: ok('ran list_tabs {"x":1}') });
@@ -406,6 +407,18 @@ describe("browser router (the MCP server's side)", () => {
     await settled;
     await until(() => received.some((m) => m.type === MSG.CANCEL_CALL));
     expect(received.find((m) => m.type === MSG.CANCEL_CALL).id).toBe(received.find((m) => m.type === MSG.CALL).id);
+  });
+
+  it("refuses save_javascript through a helper that does not announce cancellation", async () => {
+    const user = newUser();
+    await startHost(user, { onCall: () => ok("x") });
+    const router = newRouter(user);
+    await router.call("list_tabs", {});
+    for (const host of router.hosts.values()) host.welcome.features = ["images"];
+    await expect(router.call("save_javascript", { title: "t" })).rejects.toThrow(/out of date.*setup/s);
+    for (const host of router.hosts.values()) delete host.welcome.features;
+    await expect(router.call("save_javascript", { title: "t" })).rejects.toThrow(/out of date/);
+    await expect(router.call("list_tabs", {})).resolves.toEqual(ok("x"));
   });
 
   it("does not forward cancellation of other tools, and rejects an already aborted call", async () => {

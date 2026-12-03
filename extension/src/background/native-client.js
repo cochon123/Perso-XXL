@@ -1,7 +1,7 @@
 // The extension's link to the local helper: a native messaging port (see docs/ARCHITECTURE.md).
 // The browser starts the helper (`perso-xxl host`) when we connect and stops it when the port closes.
 
-import { FEATURES, HOST_NAME, MSG, PROTOCOL_VERSION } from "../../../shared/protocol.js";
+import { FEATURES, HOST_NAME, MSG, PROTOCOL_VERSION, UPDATE_HELPER_HELP } from "../../../shared/protocol.js";
 
 const INSTALL_ID_KEY = "installId";
 const HELLO_TIMEOUT_MS = 3500;
@@ -101,6 +101,11 @@ export function createNativeClient({
         // The helper confines calls from a tab-locked agent run to that tab; the dispatcher enforces it.
         const options = Number.isInteger(message.lockTabId) ? [{ lock: { tabId: message.lockTabId } }] : [];
         if (message.tool === "save_javascript") {
+          // Over a helper that cannot forward cancellation, an approval could not be closed when the agent gives up.
+          if (!info.features.includes(FEATURES.CANCEL)) {
+            post({ type: MSG.RESULT, id: message.id, result: { isError: true, content: [{ type: "text", text: UPDATE_HELPER_HELP }] } });
+            break;
+          }
           const controller = new AbortController();
           scriptCalls.set(message.id, controller);
           options[0] = { ...options[0], signal: controller.signal };

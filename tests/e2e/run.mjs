@@ -798,35 +798,27 @@ async function main() {
     });
 
     if (!argv.has("--skip-scripts")) {
-      await check("javascript. MCP approval runs a script with direct network access blocked", async () => {
-        const tab = untrustedJson(await mcp.call("list_tabs", {})).find((entry) => entry.url === PAGE_URL);
-        const permissions = await openTab(port, `chrome://extensions/?id=${CHROME_EXTENSION_IDS[0]}`);
+      const extensionId = CHROME_EXTENSION_IDS[0];
+      /** Flips the browser's own "Allow user scripts" switch for the extension, like the user would on chrome://extensions. */
+      const setUserScriptsAccess = async (allowed) => {
+        const permissions = await openTab(port, `chrome://extensions/?id=${extensionId}`);
         try {
           await permissions.eval(`new Promise((resolve, reject) => chrome.developerPrivate.updateExtensionConfiguration(
-            { extensionId: ${JSON.stringify(CHROME_EXTENSION_IDS[0])}, userScriptsAccess: true },
+            { extensionId: ${JSON.stringify(extensionId)}, userScriptsAccess: ${allowed} },
             () => chrome.runtime.lastError ? reject(new Error(chrome.runtime.lastError.message)) : resolve(true)
           ))`);
         } finally {
           permissions.close();
         }
-        const config = await options.eval(`chrome.runtime.sendMessage({type:"pxxl:script-settings",action:"enable",enabled:true})`);
-        expect(config.result?.available, JSON.stringify(config));
-        const proposal = {
-          tabId: tab.id,
-          title: "Change the player speed",
-          description: "Set a fixture attribute and check the browser blocks direct fetch.",
-          javascript: `document.body.dataset.scriptRan = "true";
-    document.body.dataset.scriptRuns = String(Number(document.body.dataset.scriptRuns || 0) + 1);
-    const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
-    Promise.allSettled(probes).then((results) => {
-      document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
-    });`,
-        };
+      };
+      const scriptSettings = async (action, values = "") =>
+        (await options.eval(`chrome.runtime.sendMessage({type:"pxxl:script-settings",action:${JSON.stringify(action)}${values}})`)).result;
+      /** Proposes `proposal` over MCP and clicks "Allow this script" in the real approval window. Returns the saved modification. */
+      const proposeAndApprove = async (proposal) => {
         const pending = mcp.call("save_javascript", proposal);
         const approval = await attachToPage(port, (t) => t.url.includes("/scripts/approval.html?request="));
         try {
           await waitFor(() => approval.eval(`document.querySelector("#behavior").textContent === ${JSON.stringify(proposal.title)}`));
-          expect(!(await page.eval("document.body.dataset.scriptRan")), "JavaScript ran before approval");
           const rect = await approval.eval(`(() => {
             const r = document.querySelector('[data-decision="once"]').getBoundingClientRect();
             return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
@@ -840,6 +832,30 @@ async function main() {
         expect(!result.isError, textOf(result));
         const mod = JSON.parse(textOf(await mcp.call("list_modifications", {}))).find((m) => m.title === proposal.title);
         expect(mod?.scope.origin === new URL(PAGE_URL).origin, JSON.stringify(mod));
+        return mod;
+      };
+      const countRuns = () => page.eval("document.body.dataset.scriptRuns");
+
+      await check("javascript. MCP approval runs a script with direct network access blocked", async () => {
+        const tab = untrustedJson(await mcp.call("list_tabs", {})).find((entry) => entry.url === PAGE_URL);
+        await setUserScriptsAccess(true);
+        const config = await scriptSettings("enable", ",enabled:true");
+        expect(config?.available, JSON.stringify(config));
+        const proposal = {
+          tabId: tab.id,
+          title: "Change the player speed",
+          description: "Set a fixture attribute and check the browser blocks direct fetch.",
+          javascript: `document.body.dataset.scriptRan = "true";
+    document.body.dataset.scriptRuns = String(Number(document.body.dataset.scriptRuns || 0) + 1);
+    document.body.dataset.firstSaw = String(globalThis.pxxlShared);
+    globalThis.pxxlShared = "first";
+    const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
+    Promise.allSettled(probes).then((results) => {
+      document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
+    });`,
+        };
+        expect(!(await page.eval("document.body.dataset.scriptRan")), "JavaScript ran before approval");
+        const mod = await proposeAndApprove(proposal);
         await page.send("Page.bringToFront");
         await reloadPage(page);
         await waitFor(() => page.eval("document.body.dataset.scriptNetwork"));
@@ -847,7 +863,24 @@ async function main() {
         expect(await page.eval('fetch("/js-network-probe").then(() => true)'), "the site lost access to its own fetch");
         // Registered with the browser, so it starts once per page load (give a second start time to show itself).
         await sleep(1500);
-        expect(await page.eval("document.body.dataset.scriptRuns") === "1", `expected exactly one run, got ${await page.eval("document.body.dataset.scriptRuns")}`);
+        expect(await countRuns() === "1", `expected exactly one run, got ${await countRuns()}`);
+
+        // A second approved script on the same origin does not see the first one's globals: one world per script.
+        const second = await proposeAndApprove({
+          tabId: tab.id,
+          title: "Second script",
+          description: "Checks that it does not share globals with another script.",
+          javascript: `document.body.dataset.secondSaw = String(globalThis.pxxlShared);
+    globalThis.pxxlShared = "second";`,
+        });
+        await reloadPage(page);
+        await waitFor(() => page.eval("document.body.dataset.secondSaw"));
+        await sleep(1000);
+        const sawFirst = await page.eval("document.body.dataset.firstSaw");
+        const sawSecond = await page.eval("document.body.dataset.secondSaw");
+        expect(sawFirst === "undefined" && sawSecond === "undefined", `scripts share a world: first saw ${sawFirst}, second saw ${sawSecond}`);
+        expect(!(await mcp.call("delete_modification", { id: second.id })).isError, "could not delete the second script");
+
         expect(!(await mcp.call("set_modification_enabled", { id: mod.id, enabled: false })).isError, "could not turn off the script");
         await reloadPage(page);
         await sleep(1500);
@@ -858,12 +891,38 @@ async function main() {
         await reloadPage(page);
         await waitFor(() => page.eval("document.body.dataset.scriptRan"));
         await sleep(1500);
-        expect(await page.eval("document.body.dataset.scriptRuns") === "1", "re-enabled script did not run exactly once");
+        expect(await countRuns() === "1", "re-enabled script did not run exactly once");
         expect(!(await mcp.call("delete_modification", { id: mod.id })).isError, "could not delete the script");
         await reloadPage(page);
         await sleep(1500);
         expect(!(await page.eval("document.body.dataset.scriptRan")), "deleted JavaScript ran on reload");
-        return "browser approval required, fetch blocked, runs once per load via registration; disable and delete stop it on the next load";
+        return "approval required, fetch blocked, once per load, one world per script; disable and delete stop it on the next load";
+      });
+
+      await check("javascript. revoking while the browser's user-scripts switch is off is repaired when it comes back on", async () => {
+        const tab = untrustedJson(await mcp.call("list_tabs", {})).find((entry) => entry.url === PAGE_URL);
+        const mod = await proposeAndApprove({
+          tabId: tab.id,
+          title: "Revoked while the switch is off",
+          description: "Used to check that a failed revocation is retried.",
+          javascript: `document.body.dataset.revokedRan = "true";`,
+        });
+        await page.send("Page.bringToFront");
+        await reloadPage(page);
+        await waitFor(() => page.eval("document.body.dataset.revokedRan"));
+        await setUserScriptsAccess(false);
+        const off = await mcp.call("set_modification_enabled", { id: mod.id, enabled: false });
+        expect(!off.isError, textOf(off));
+        const pending = await scriptSettings("status");
+        expect(pending.sync?.pending === true, `the failed revocation should be pending: ${JSON.stringify(pending)}`);
+        await setUserScriptsAccess(true);
+        // Nothing woke the background when the switch came back: the periodic retry, tab events and page loads do.
+        await waitFor(async () => (await scriptSettings("status")).sync?.pending === false, 45_000, 500);
+        await reloadPage(page);
+        await sleep(1500);
+        expect(!(await page.eval("document.body.dataset.revokedRan")), "a script turned off while the browser switch was off ran again");
+        await mcp.call("delete_modification", { id: mod.id });
+        return "failure surfaced as pending, repaired after the switch came back, no run on the next load after repair";
       });
     }
 

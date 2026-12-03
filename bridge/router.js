@@ -3,7 +3,7 @@
 // See docs/ARCHITECTURE.md ("Choosing a browser").
 
 import { randomUUID } from "node:crypto";
-import { CALL_TIMEOUT_MS, EXTENSION_WAIT_MS, MSG } from "../shared/protocol.js";
+import { CALL_TIMEOUT_MS, EXTENSION_WAIT_MS, FEATURES, MSG, UPDATE_HELPER_HELP } from "../shared/protocol.js";
 import { connectToHost, listEndpoints, removeEndpoint, sendJson } from "./ipc.js";
 import { defaultContext, tokenFile } from "./paths.js";
 import { readOrCreateToken } from "./token.js";
@@ -130,6 +130,8 @@ export class BrowserRouter {
     const host = await this.#pickHost();
     if (!host) throw new Error(this.pinHost || this.pinInstallId ? PINNED_GONE_HELP : NO_BROWSER_HELP);
     if (signal?.aborted) throw new Error("The call was cancelled.");
+    // A helper from before cancellation existed would ignore `cancel_call` and leave the approval open.
+    if (tool === "save_javascript" && !host.welcome?.features?.includes(FEATURES.CANCEL)) throw new Error(UPDATE_HELPER_HELP);
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const onAbort = () => {

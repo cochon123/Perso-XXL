@@ -637,26 +637,11 @@ async function main() {
     });
 
     if (!argv.has("--skip-scripts")) {
-      await check("javascript. MCP approval runs a script with direct network access blocked", async () => {
-        const config = await bidi.json(optionsTab, `browser.runtime.sendMessage({
-          type:"pxxl:script-settings",action:"enable",enabled:true
-        }).then(JSON.stringify)`);
-        expect(config.result?.available, JSON.stringify(config));
-        const proposal = {
-          tabId,
-          title: "Change the player speed",
-          description: "Set a fixture attribute and check the browser blocks direct fetch.",
-          javascript: `document.body.dataset.scriptRan = "true";
-    document.body.dataset.scriptRuns = String(Number(document.body.dataset.scriptRuns || 0) + 1);
-    const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
-    Promise.allSettled(probes).then((results) => {
-      document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
-    });`,
-        };
+      /** Proposes `proposal` over MCP and clicks "Allow this script" in the real approval window. Returns the saved modification. */
+      const proposeAndApprove = async (proposal) => {
         const pending = bridge.call("save_javascript", proposal);
         const approval = await waitForExtensionPage(bidi, `${EXT_ORIGIN}/scripts/approval.html?request=`);
         await waitFor(() => bidi.evalIn(approval, `document.querySelector("#behavior").textContent === ${JSON.stringify(proposal.title)}`));
-        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "JavaScript ran before approval");
         const { x, y } = await bidi.json(approval, `(() => {
           const r = document.querySelector('[data-decision="once"]').getBoundingClientRect();
           return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
@@ -676,30 +661,72 @@ async function main() {
         expect(!result.isError, textOf(result));
         const mod = JSON.parse(textOf(await bridge.call("list_modifications", {}))).find((m) => m.title === proposal.title);
         expect(mod?.scope.origin === new URL(PAGE_URL).origin, JSON.stringify(mod));
-        await bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
-        await waitFor(() => bidi.evalIn(fixtureTab, "document.body.dataset.scriptNetwork"));
-        expect(await bidi.evalIn(fixtureTab, "document.body.dataset.scriptNetwork === 'blocked'"), "User script could make a direct fetch");
+        return mod;
+      };
+      const reload = () => bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
+      const dataset = (name) => bidi.evalIn(fixtureTab, `document.body.dataset.${name}`);
+
+      await check("javascript. MCP approval runs a script with direct network access blocked", async () => {
+        const config = await bidi.json(optionsTab, `browser.runtime.sendMessage({
+          type:"pxxl:script-settings",action:"enable",enabled:true
+        }).then(JSON.stringify)`);
+        expect(config.result?.available, JSON.stringify(config));
+        const proposal = {
+          tabId,
+          title: "Change the player speed",
+          description: "Set a fixture attribute and check the browser blocks direct fetch.",
+          javascript: `document.body.dataset.scriptRan = "true";
+    document.body.dataset.scriptRuns = String(Number(document.body.dataset.scriptRuns || 0) + 1);
+    document.body.dataset.firstSaw = String(globalThis.pxxlShared);
+    globalThis.pxxlShared = "first";
+    const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
+    Promise.allSettled(probes).then((results) => {
+      document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
+    });`,
+        };
+        expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "JavaScript ran before approval");
+        const mod = await proposeAndApprove(proposal);
+        await reload();
+        await waitFor(() => dataset("scriptNetwork"));
+        expect(await dataset("scriptNetwork") === "blocked", "User script could make a direct fetch");
         expect(await bidi.evalIn(fixtureTab, 'fetch("/js-network-probe").then(() => true)'), "the site lost access to its own fetch");
         // Registered with the browser, so it starts once per page load (give a second start time to show itself).
         await sleep(1500);
-        const runs = await bidi.evalIn(fixtureTab, "document.body.dataset.scriptRuns");
+        const runs = await dataset("scriptRuns");
         expect(runs === "1", `expected exactly one run, got ${runs}`);
+
+        // A second approved script on the same origin does not see the first one's globals: one world per script.
+        const second = await proposeAndApprove({
+          tabId,
+          title: "Second script",
+          description: "Checks that it does not share globals with another script.",
+          javascript: `document.body.dataset.secondSaw = String(globalThis.pxxlShared);
+    globalThis.pxxlShared = "second";`,
+        });
+        await reload();
+        await waitFor(() => dataset("secondSaw"));
+        await sleep(1000);
+        const sawFirst = await dataset("firstSaw");
+        const sawSecond = await dataset("secondSaw");
+        expect(sawFirst === "undefined" && sawSecond === "undefined", `scripts share a world: first saw ${sawFirst}, second saw ${sawSecond}`);
+        expect(!(await bridge.call("delete_modification", { id: second.id })).isError, "could not delete the second script");
+
         expect(!(await bridge.call("set_modification_enabled", { id: mod.id, enabled: false })).isError, "could not turn off the script");
-        await bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
+        await reload();
         await sleep(1500);
         expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "disabled JavaScript ran on reload");
         // Only the user can turn it back on (the agent tool refuses); the settings page writes through the background.
         const back = await bidi.json(optionsTab, `browser.runtime.sendMessage({type:"pxxl:store-write",method:"setEnabled",args:[${JSON.stringify(mod.id)},true]}).then(JSON.stringify)`);
         expect(back?.result?.enabled === true, JSON.stringify(back));
-        await bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
-        await waitFor(() => bidi.evalIn(fixtureTab, "document.body.dataset.scriptRan"));
+        await reload();
+        await waitFor(() => dataset("scriptRan"));
         await sleep(1500);
-        expect((await bidi.evalIn(fixtureTab, "document.body.dataset.scriptRuns")) === "1", "re-enabled script did not run exactly once");
+        expect((await dataset("scriptRuns")) === "1", "re-enabled script did not run exactly once");
         expect(!(await bridge.call("delete_modification", { id: mod.id })).isError, "could not delete the script");
-        await bidi.send("browsingContext.reload", { context: fixtureTab, wait: "complete" });
+        await reload();
         await sleep(1500);
         expect(!(await bidi.evalIn(fixtureTab, "!!document.body.dataset.scriptRan")), "deleted JavaScript ran on reload");
-        return "browser approval required, fetch blocked, runs once per load via registration; disable and delete stop it on the next load";
+        return "approval required, fetch blocked, once per load, one world per script; disable and delete stop it on the next load";
       });
     }
 

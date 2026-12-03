@@ -91,6 +91,7 @@ function createPanel({ store }) {
     store.watch((mods) => setMods(mods));
     store.list().then(setMods);
     store.watchSettings(refreshStatus);
+    watchScriptSync();
     chrome.runtime.onMessage.addListener(onPageMessage);
     // Keyboard shortcuts and the picker hand focus back here.
     window.addEventListener("focus", () => ui.chatView.hidden || ui.input.focus());
@@ -162,7 +163,8 @@ function createPanel({ store }) {
 
     ui.pageList = h("ul", { class: "mods" });
     ui.pageEmpty = h("p", { class: "empty" }, "Nothing has been changed on this page yet. Ask for something in the chat.");
-    ui.pageView = h("div", { class: "view page", hidden: true }, ui.pageEmpty, ui.pageList);
+    ui.scriptNotice = h("p", { class: "empty script-notice", role: "status", hidden: true });
+    ui.pageView = h("div", { class: "view page", hidden: true }, ui.scriptNotice, ui.pageEmpty, ui.pageList);
 
     ui.tabChat = h("button", { type: "button", role: "tab", "aria-selected": "true", onClick: () => setView("chat") }, "Chat");
     ui.tabPage = h("button", { type: "button", role: "tab", "aria-selected": "false", onClick: () => setView("page") }, "This page");
@@ -590,6 +592,22 @@ function createPanel({ store }) {
   }
 
   // ---- "This page" list
+  /** Shows when the browser could not yet remove or update a script (the background keeps retrying). */
+  function watchScriptSync() {
+    const show = (state) => {
+      ui.scriptNotice.hidden = !state?.pending;
+      ui.scriptNotice.textContent = state?.pending
+        ? "Perso XXL couldn’t update a JavaScript change in the browser yet, so a script you turned off or deleted may still run. It will retry; reload the page after."
+        : "";
+    };
+    try {
+      chrome.storage.local.get("javascriptSync").then((stored) => show(stored.javascriptSync), () => {});
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && changes.javascriptSync) show(changes.javascriptSync.newValue);
+      });
+    } catch {}
+  }
+
   function setMods(mods) {
     allMods = mods;
     pageMods = pageUrl ? mods.filter((m) => scopeMatches(m.scope, pageUrl)) : [];

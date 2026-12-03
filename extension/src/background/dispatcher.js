@@ -136,7 +136,10 @@ export function createDispatcher({ browser, store, scripts, delay = (ms) => new 
       try {
         const tab = await resolveTab(tabId);
         const mod = await scripts.save({ tab, id, title, description, javascript, signal });
-        return textResult(`Saved "${mod.title}" (id ${mod.id}) for ${mod.scope.origin}. Reload the page to run it.`);
+        const warning = (await scripts.syncStatus?.())?.pending
+          ? " The browser did not accept the update yet; Perso XXL will retry, so it may not run until then."
+          : "";
+        return textResult(`Saved "${mod.title}" (id ${mod.id}) for ${mod.scope.origin}. Reload the page to run it.${warning}`);
       } catch (error) {
         return errorResult(error.message);
       }

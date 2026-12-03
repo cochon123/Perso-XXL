@@ -204,6 +204,9 @@ function wireJavaScriptSettings() {
       toggle.disabled = false;
       toggle.checked = config.enabled;
       status.textContent = config.enabled && !config.available ? help : "";
+      if (config.sync?.pending) {
+        status.textContent = "Perso XXL couldn’t update the browser’s user scripts yet, so a script you turned off or deleted may still run. It will retry; reload the page after.";
+      }
       sites.replaceChildren(...Object.entries(config.sites).sort(([a], [b]) => a.localeCompare(b)).map(([origin, choice]) =>
         el(
           "li", { class: "row" },
