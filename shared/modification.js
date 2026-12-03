@@ -207,6 +207,9 @@ export function scopeMatches(scope, url) {
   return scope.paths.some((glob) => typeof glob === "string" && globToRegExp(glob).test(pathname));
 }
 
+/** True for a string that can be a modification id as it is stored (no trimming, no coercion). */
+export const isModificationId = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+
 export function newModificationId() {
   const chars = new Uint8Array(12);
   if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(chars);

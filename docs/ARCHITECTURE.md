@@ -218,14 +218,28 @@ future requests. Cancelling a run, closing the window or letting the prompt expi
 a saved decision. Approvals and saved scripts are stored in `chrome.storage.local`. The normal CSS save, preview and
 import paths cannot create an approved script. Only the user can enable a disabled script from the UI.
 
-The top-frame content script signals when its document is ready. The background checks the current setting, the
-origin and the saved script state before calling `userScripts.execute` in an isolated `USER_SCRIPT` world. On
-browsers that provide a document ID it targets that exact document. The source is parsed as a standalone program
-before it is wrapped in a second origin check. The world disables extension messaging. CSP and local restrictions on common network APIs limit direct requests
-from the script’s environment. Scripts can still read and alter the page DOM, which can cause the page itself to make requests.
+Approved scripts are not injected by the extension page by page. `site-scripts.js` keeps one browser-registered
+user script per enabled JavaScript change (`userScripts.register` / `update` / `unregister`, id `pxxl-script-<modification id>`):
+`matches` is the approved origin only (scheme + host, plus the port on Chrome; Firefox cannot match a port in a pattern, so
+there the origin check inside the source is what excludes other ports), `world: "USER_SCRIPT"`, `worldId: "perso-xxl"`,
+`runAt: "document_idle"`, top frame only. The browser starts it natively in every matching document, once per load.
+The source is parsed as a standalone program (a leading `#!` is rejected) and the wrapped result is parsed too before the
+approval opens, then wrapped in an origin check and a function scope. The world (`configureWorld`) disables extension
+messaging and sets a restrictive CSP; local restrictions on common network APIs limit direct requests from the script's
+environment. Scripts can still read and alter the page DOM, which can cause the page itself to make requests.
 
-Turning scripts off, disabling or deleting a saved change prevents future execution. Reload to clear effects from
-the current document. Saving an approved script also takes effect on the next load.
+`sync()` is the one serialized function that brings registrations in line with storage: it unregisters orphans, disabled
+and deleted scripts (and everything while JavaScript is off) and registers or updates the rest. The store awaits it inside
+every write to `modifications`, and settings changes await it too, so "disabled" or "deleted" is true in the browser
+before the call reports success. It also runs when the background starts (worker start, install, browser startup).
+The approval prompt keeps its single slot until the script and policy are committed; policy changes and that commit
+share one queue, and the commit rechecks the toggle, the site policy and cancellation (an older approval never
+overwrites a newer "decline"). An MCP `notifications/cancelled` reaches the browser as `cancel_call` and denies a
+pending approval.
+
+Cutoff: turning scripts off, disabling or deleting a change means it will not start on the next load. A script
+already running on an open page keeps running until that page is reloaded. Saving an approved script also takes
+effect on the next load.
 
 ## Transport: native messaging (`shared/protocol.js`, `bridge/`)
 

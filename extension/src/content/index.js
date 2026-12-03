@@ -26,8 +26,6 @@ function start() {
       ? new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }))
       : Promise.resolve();
 
-  domReady.then(() => chrome.runtime.sendMessage({ type: RPC.SCRIPT_DOCUMENT }).catch(() => {}));
-
   const hostname = location.hostname;
   store.list({ host: hostname }).then((mods) => engine.setModifications(mods));
   store.watch((mods) => engine.setModifications(mods), { host: hostname });

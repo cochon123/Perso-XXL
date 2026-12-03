@@ -736,6 +736,35 @@ describe("native client", () => {
     expect(ports[0].sent.filter((m) => m.type === MSG.RESULT).map((m) => m.id)).toEqual(["1", "2"]);
   });
 
+  it("aborts a pending save_javascript call when the helper cancels it", async () => {
+    const { ports, dispatcher } = await connected();
+    let signal;
+    dispatcher.run.mockImplementation((_tool, _args, options) => {
+      signal = options.signal;
+      return new Promise(() => {});
+    });
+    ports[0].receive({ type: MSG.CALL, id: "7", tool: "save_javascript", args: {} });
+    await tick();
+    expect(signal.aborted).toBe(false);
+    ports[0].receive({ type: MSG.CANCEL_CALL, id: "other" });
+    expect(signal.aborted).toBe(false);
+    ports[0].receive({ type: MSG.CANCEL_CALL, id: "7" });
+    expect(signal.aborted).toBe(true);
+  });
+
+  it("hands the cancel signal from the dispatcher to the script approval", async () => {
+    const save = vi.fn(async () => ({ id: "mod_1", title: "T", scope: { origin: "https://example.test" } }));
+    const dispatcher = createDispatcher({
+      browser: { tabs: { get: async (id) => ({ id, url: "https://example.test/" }) }, windows: {} },
+      store: {},
+      scripts: { save },
+      delay: async () => {},
+    });
+    const controller = new AbortController();
+    await dispatcher.run("save_javascript", { tabId: 3, title: "T", description: "D", javascript: "1;" }, { signal: controller.signal });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal, id: undefined }));
+  });
+
   it("reports a missing host (Chrome and Firefox wording) and retries with growing delays", async () => {
     const chrome = setup({ failWith: "Specified native messaging host not found." });
     await chrome.client.connect();

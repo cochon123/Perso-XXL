@@ -95,7 +95,7 @@ To allow behavior changes like setting playback speed, open Perso XXL settings a
 
 When an agent proposes JavaScript, the browser opens a window with the exact site, the proposed behavior, and the source code. You can approve the current script, approve future requests for that site, decline this request, or decline future requests. Use **Ask again** in settings to clear a saved decision. Approving a script allows that version to run on later visits to the same origin.
 
-Reload the page after saving, disabling, or deleting a JavaScript change. The panel and settings mark these changes with a JavaScript label. Imported scripts require a fresh proposal and approval.
+JavaScript changes are registered with the browser and start on the next load of the page. Saving, disabling, or deleting one takes effect then: a script already running on an open page keeps running until you reload it. The panel and settings mark these changes with a JavaScript label. Imported scripts require a fresh proposal and approval.
 
 Scripts run apart from the extension and the site’s JavaScript. The browser’s content security policy and the script runner restrict common direct network APIs. Scripts still share the page’s DOM and can cause the page to make requests.
 

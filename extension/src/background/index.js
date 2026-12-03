@@ -21,8 +21,10 @@ const RECONNECT_PERIOD_MINUTES = 0.5;
 const CONNECT_WAIT_MS = 1500;
 
 const manifest = chrome.runtime.getManifest();
-const store = createStore();
-const scripts = createSiteScripts({ browser: globalThis.browser ?? chrome, store });
+// Browser-registered user scripts follow storage: every write to modifications waits for `scripts.sync()`.
+let scripts;
+const store = createStore({ afterWrite: () => scripts.sync() });
+scripts = createSiteScripts({ browser: globalThis.browser ?? chrome, store });
 const dispatcher = createDispatcher({ browser: chrome, store, scripts });
 const messenger = createTabMessenger(chrome);
 const panelRelay = createPanelRelay({ tabs: chrome.tabs, panelUrl: chrome.runtime.getURL(PANEL_PAGE) });
@@ -59,9 +61,14 @@ chrome.commands.onCommand.addListener(async (command) => {
   if (tab) togglePanel(tab);
 });
 
+// Registered user scripts live in the browser: check them against storage whenever the background starts.
+const reconcileScripts = () => scripts.sync().catch((error) => console.warn("Perso XXL could not update user scripts:", error.message));
+
 chrome.runtime.onInstalled.addListener(({ reason }) => {
+  reconcileScripts();
   if (reason === "install") chrome.runtime.openOptionsPage();
 });
+chrome.runtime.onStartup.addListener(reconcileScripts);
 
 chrome.alarms.get(RECONNECT_ALARM).then((alarm) => {
   if (!alarm) chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: RECONNECT_PERIOD_MINUTES });
@@ -94,9 +101,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       Promise.resolve().then(() =>
         message.type === RPC.SCRIPT_SETTINGS ? scripts.settingsMessage(message, sender) : scripts.approvalMessage(message, sender),
       ).then((result) => sendResponse({ result }), (error) => sendResponse({ error: error.message }));
-      return true;
-    case RPC.SCRIPT_DOCUMENT:
-      scripts.runForDocument(sender).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
       return true;
     case RPC.HELPER_RECONNECT:
       reconnectBriefly().then(() => sendResponse(helperStatus()));
@@ -141,4 +145,5 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+reconcileScripts();
 helper.connect();

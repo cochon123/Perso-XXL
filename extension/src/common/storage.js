@@ -1,7 +1,7 @@
 // Settings and modifications in chrome.storage.local (see docs/ARCHITECTURE.md "Storage").
 // The area is injected so the logic can be tested without a browser.
 
-import { hostMatches, newModificationId, validateModification } from "../../../shared/modification.js";
+import { hostMatches, isModificationId, newModificationId, validateModification } from "../../../shared/modification.js";
 import { RPC } from "./messages.js";
 
 const MODIFICATIONS = "modifications";
@@ -31,6 +31,7 @@ export function createStore({
   area = globalThis.chrome?.storage?.local,
   onChanged = globalThis.chrome?.storage?.onChanged,
   now = Date.now,
+  afterWrite,
 } = {}) {
   // Read-modify-write cycles on the modifications object must not interleave.
   let queue = Promise.resolve();
@@ -40,7 +41,12 @@ export function createStore({
     return run;
   };
   const readAll = async () => (await area.get(MODIFICATIONS))[MODIFICATIONS] ?? {};
-  const writeAll = (all) => area.set({ [MODIFICATIONS]: all });
+  // `afterWrite` (the background keeps browser script registrations in step with storage) is awaited inside the
+  // same exclusive section, so a write only reports success once the registrations agree with it.
+  const writeAll = async (all) => {
+    await area.set({ [MODIFICATIONS]: all });
+    await afterWrite?.();
+  };
 
   /** Validate and write one modification; `all` is mutated. Returns `{ok, value, warnings}` or `{ok:false, errors}`. */
   function put(all, input, id) {
@@ -98,22 +104,31 @@ export function createStore({
       });
     },
 
-    /** Called by the background only after validating the site and obtaining approval. */
+    /**
+     * Called by the background only after validating the site and obtaining approval. `id` (omitted for a new
+     * script) must name an existing JavaScript modification of the same origin; that is checked here, inside the
+     * write, so nothing can change between the check and the write.
+     */
     saveScript(script, id) {
       return exclusive(async () => {
         const all = await readAll();
-        const previous = id ? all[id] : null;
-        if (id && (!previous?.javascript || previous.scope.origin !== script.scope.origin)) {
-          throw new Error("The saved JavaScript change was removed or changed before approval.");
+        let previous = null;
+        if (id !== undefined) {
+          previous = isModificationId(id) && Object.hasOwn(all, id) ? all[id] : null;
+          if (!previous?.javascript || previous.scope?.origin !== script.scope.origin) {
+            throw new Error("The saved JavaScript change was removed or changed before approval.");
+          }
         }
+        let newId = id;
+        if (id === undefined) do newId = newModificationId(); while (Object.hasOwn(all, newId));
         const value = {
           ...script,
-          id: id ?? newModificationId(),
+          id: newId,
           enabled: previous?.enabled ?? true,
           createdAt: previous?.createdAt ?? now(),
           updatedAt: now(),
         };
-        all[value.id] = value;
+        all[newId] = value;
         await writeAll(all);
         return value;
       });

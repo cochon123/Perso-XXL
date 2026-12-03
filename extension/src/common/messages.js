@@ -41,7 +41,6 @@ export const RPC = Object.freeze({
   /** panel → background: forget this tab's chat memory. */
   SCRIPT_SETTINGS: "pxxl:script-settings",
   SCRIPT_APPROVAL: "pxxl:script-approval",
-  SCRIPT_DOCUMENT: "pxxl:script-document",
   CLEAR_CHAT: "pxxl:clear-chat",
   /** panel → background: open the settings page. */
   OPEN_OPTIONS: "pxxl:open-options",

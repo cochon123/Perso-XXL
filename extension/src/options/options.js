@@ -271,7 +271,7 @@ function modRow(mod) {
     "div",
     { class: `mod${mod.enabled ? "" : " off"}` },
     switchBtn,
-    el("div", { class: "mod-text" }, el("strong", {}, mod.title), mod.javascript ? el("span", { class: "pill" }, "JavaScript") : null, mod.request ? el("span", { class: "mod-request" }, mod.request) : null),
+    el("div", { class: "mod-text" }, el("strong", {}, mod.title), mod.javascript ? el("span", { class: "pill", title: "Starts on the next page load. Turning it off or deleting it does not stop a copy already running until you reload." }, "JavaScript") : null, mod.request ? el("span", { class: "mod-request" }, mod.request) : null),
     viewBtn,
     deleteBtn,
     details,

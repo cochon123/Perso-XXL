@@ -816,6 +816,7 @@ async function main() {
           title: "Change the player speed",
           description: "Set a fixture attribute and check the browser blocks direct fetch.",
           javascript: `document.body.dataset.scriptRan = "true";
+    document.body.dataset.scriptRuns = String(Number(document.body.dataset.scriptRuns || 0) + 1);
     const probes = [fetch("/js-network-probe"), window.fetch("/js-network-probe"), document.defaultView.fetch("/js-network-probe")];
     Promise.allSettled(probes).then((results) => {
       document.body.dataset.scriptNetwork = results.every((result) => result.status === "rejected") ? "blocked" : "allowed";
@@ -844,11 +845,25 @@ async function main() {
         await waitFor(() => page.eval("document.body.dataset.scriptNetwork"));
         expect(await page.eval("document.body.dataset.scriptNetwork === 'blocked'"), "User script could make a direct fetch");
         expect(await page.eval('fetch("/js-network-probe").then(() => true)'), "the site lost access to its own fetch");
+        // Registered with the browser, so it starts once per page load (give a second start time to show itself).
+        await sleep(1500);
+        expect(await page.eval("document.body.dataset.scriptRuns") === "1", `expected exactly one run, got ${await page.eval("document.body.dataset.scriptRuns")}`);
         expect(!(await mcp.call("set_modification_enabled", { id: mod.id, enabled: false })).isError, "could not turn off the script");
         await reloadPage(page);
+        await sleep(1500);
         expect(!(await page.eval("document.body.dataset.scriptRan")), "disabled JavaScript ran on reload");
-        await mcp.call("delete_modification", { id: mod.id });
-        return "browser approval required, fetch blocked, disable takes effect on reload";
+        // Only the user can turn it back on (the agent tool refuses); the settings page writes through the background.
+        const back = await options.eval(`chrome.runtime.sendMessage({type:"pxxl:store-write",method:"setEnabled",args:[${JSON.stringify(mod.id)},true]})`);
+        expect(back?.result?.enabled === true, JSON.stringify(back));
+        await reloadPage(page);
+        await waitFor(() => page.eval("document.body.dataset.scriptRan"));
+        await sleep(1500);
+        expect(await page.eval("document.body.dataset.scriptRuns") === "1", "re-enabled script did not run exactly once");
+        expect(!(await mcp.call("delete_modification", { id: mod.id })).isError, "could not delete the script");
+        await reloadPage(page);
+        await sleep(1500);
+        expect(!(await page.eval("document.body.dataset.scriptRan")), "deleted JavaScript ran on reload");
+        return "browser approval required, fetch blocked, runs once per load via registration; disable and delete stop it on the next load";
       });
     }
 
