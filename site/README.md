@@ -20,5 +20,5 @@ or fails, the card stays. To publish the video, add the two files to `site/media
 ## Optional JavaScript section
 
 The section about opt-in JavaScript approval is one block in `index.html`, between the comments
-`JS-SECTION:START` and `JS-SECTION:END`. Delete that block (and the "JS section" rules at the end of the
-X
+`JS-SECTION:START` and `JS-SECTION:END`. Delete that block, and optionally its CSS (`.sec--dark`, `.ticks`,
+`.dialog*`, `.b`), to remove it. Nothing else on the page mentions it.
