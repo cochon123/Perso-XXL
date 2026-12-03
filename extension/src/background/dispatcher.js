@@ -65,9 +65,10 @@ export function createDispatcher({ browser, store, scripts, delay = (ms) => new 
    * For a JavaScript change, "saved" and "applied in the browser" can differ: say which one this is. While the
    * browser has not removed the script yet it may still start on the next load.
    */
-  async function withApplied(text) {
-    const status = await scripts?.syncStatus?.();
-    if (!status?.pending) return `${text} The browser has stopped it from starting on the next load.`;
+  function withApplied(text, applied) {
+    // "Stopped" is only said when the reconcile that ran with the change verified, from the registrations the browser
+    // reported afterwards, that nothing wrong is left. The stored status is never used as proof.
+    if (applied?.ok === true) return `${text} The browser has stopped it from starting on the next load.`;
     return `${text} Saved, but the browser has not applied it yet, so the script may still run on the next load. Perso XXL will retry; reload the page after.`;
   }
 
@@ -146,9 +147,9 @@ export function createDispatcher({ browser, store, scripts, delay = (ms) => new 
       try {
         const tab = await resolveTab(tabId);
         const mod = await scripts.save({ tab, id, title, description, javascript, signal });
-        const warning = (await scripts.syncStatus?.())?.pending
-          ? " The browser did not accept the update yet; Perso XXL will retry, so it may not run until then."
-          : "";
+        const warning = mod.applied?.ok === true
+          ? ""
+          : " The browser did not accept the update yet; Perso XXL will retry, so it may not run until then.";
         return textResult(`Saved "${mod.title}" (id ${mod.id}) for ${mod.scope.origin}. Reload the page to run it.${warning}`);
       } catch (error) {
         return errorResult(error.message);
@@ -169,14 +170,14 @@ export function createDispatcher({ browser, store, scripts, delay = (ms) => new 
       const mod = await store.setEnabled(id, enabled);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
       const state = `"${mod.title}" is now ${mod.enabled ? "on" : "off"}.`;
-      return textResult(mod.javascript ? await withApplied(state) : state);
+      return textResult(mod.javascript ? withApplied(state, mod.applied) : state);
     },
 
     async delete_modification({ id }, lock) {
       if (!(await visibleModification(id, lock))) return errorResult(`No saved modification has id "${id}".`);
       const mod = await store.remove(id);
       if (!mod) return errorResult(`No saved modification has id "${id}".`);
-      return textResult(mod.javascript ? await withApplied(`Deleted "${mod.title}".`) : `Deleted "${mod.title}".`);
+      return textResult(mod.javascript ? withApplied(`Deleted "${mod.title}".`, mod.applied) : `Deleted "${mod.title}".`);
     },
   };
 

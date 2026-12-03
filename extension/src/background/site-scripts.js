@@ -168,11 +168,17 @@ export function createSiteScripts({
 
   // The last reconcile's verdict, only a hint for deciding when to look again. Until one has run, we do not know.
   let inSync = false;
+  // Evidence that registrations may exist even when they cannot be read: scripts were in use (kept in memory so a
+  // storage clear cannot erase it), or the last successful read of the registrations was not empty.
+  let everUsed = false;
+  let seenRegistrations = false;
+  // Bumped whenever the settings or modifications keys are removed from storage (a clear): an approval that started
+  // before it must not write its script back.
+  let clearGeneration = 0;
 
   /** Records what the UI should say. Written only when it changes; read from storage, not from memory. */
-  async function recordStatus({ pending, unknown = false, message = "", used }) {
+  async function recordStatus({ pending, unknown = false, message = "" }) {
     const stored = (await area.get(SYNC_KEY))[SYNC_KEY];
-    const everUsed = used || stored?.used === true;
     // "Unknown until the browser allows user scripts" is only worth saying where scripts are, or were, in use.
     const show = pending && (!unknown || everUsed);
     const next = { pending: show, unknown: show && unknown, message: show ? message : "", used: everUsed };
@@ -195,10 +201,11 @@ export function createSiteScripts({
    * the next reconcile that can read it. Resolves `{ ok, message }`.
    */
   async function reconcileHeld() {
-    let used = false;
+    let desired = 0;
     try {
       const { wanted, used: wantedUsed } = await desiredScripts();
-      used = wantedUsed;
+      desired = wanted.size;
+      everUsed ||= wantedUsed || (await area.get(SYNC_KEY))[SYNC_KEY]?.used === true;
       const userScripts = api();
       const ours = async () => (await userScripts.getScripts()).filter((script) => script.id?.startsWith(REGISTRATION_PREFIX));
       let actual;
@@ -248,15 +255,19 @@ export function createSiteScripts({
       inSync = true;
       failures = 0;
       notBefore = 0;
-      await recordStatus({ pending: false, used }).catch(() => {});
+      seenRegistrations = after.length > 0;
+      await recordStatus({ pending: false }).catch(() => {});
       return { ok: true };
     } catch (error) {
       const message = error?.message ?? String(error);
-      inSync = false;
-      failures += 1;
-      notBefore = Date.now() + Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (failures - 1));
+      // Unreadable and nothing suggests registrations exist (a fresh install): there is nothing to keep looking for.
+      // The next startup, permission change or settings toggle looks again.
+      const idle = error?.unknown && !everUsed && !desired && !seenRegistrations;
+      inSync = Boolean(idle);
+      failures = idle ? 0 : failures + 1;
+      notBefore = idle ? 0 : Date.now() + Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (failures - 1));
       console.warn("Perso XXL could not update user scripts:", message);
-      await recordStatus({ pending: true, unknown: Boolean(error?.unknown), message, used }).catch(() => {});
+      await recordStatus({ pending: true, unknown: Boolean(error?.unknown), message }).catch(() => {});
       return { ok: false, message };
     }
   }
@@ -300,15 +311,27 @@ export function createSiteScripts({
     if (areaName !== "local") return;
     const mods = changes[MODIFICATIONS_KEY];
     const config = changes[SETTINGS_KEY];
+    if ((mods && mods.newValue === undefined) || (config && config.newValue === undefined)) clearGeneration += 1;
+    // Our own status writes (SYNC_KEY) are not relevant: they cannot change what should be registered.
     const relevant =
       (mods && scriptSignature(mods.oldValue) !== scriptSignature(mods.newValue)) ||
-      (config && (config.oldValue?.enabled === true) !== (config.newValue?.enabled === true)) ||
-      SYNC_KEY in changes;
+      (config && (config.oldValue?.enabled === true) !== (config.newValue?.enabled === true));
     if (relevant) {
       notBefore = 0;
       request().catch(() => {});
     }
   });
+
+  // The browser's own permission for user scripts changed (Firefox: granted or revoked; revoking drops the
+  // registrations): whatever we believed about them is void.
+  const permissionChanged = ({ permissions } = {}) => {
+    if (!permissions?.includes("userScripts")) return;
+    inSync = false;
+    notBefore = 0;
+    request().catch(() => {});
+  };
+  browser.permissions?.onAdded?.addListener?.(permissionChanged);
+  browser.permissions?.onRemoved?.addListener?.(permissionChanged);
 
   /** What the user should be told: whether the browser has applied every change yet. Never syncs. */
   async function syncStatus() {
@@ -429,6 +452,7 @@ export function createSiteScripts({
       if (!old?.javascript || old.scope?.origin !== origin) throw new Error("No saved JavaScript change with that ID on this site.");
     }
     if (signal?.aborted) throw new Error("JavaScript request cancelled.");
+    const clearedAt = clearGeneration;
     const config = await settings();
     if (!config.enabled) throw new Error("JavaScript was turned off.");
     const policy = config.sites[origin];
@@ -441,34 +465,39 @@ export function createSiteScripts({
         if (decision === "never") await updateSettings((current) => { current.sites[origin] = "never"; });
       }
       if (decision === "never" || decision === "deny" || signal?.aborted) throw new Error("JavaScript was not approved.");
-      // Commit: one queue task in the store. `precommit` rechecks everything and is the last thing awaited before the
-      // single write, which stores the script, its marker and (for "always on this site") the site decision together.
+      // Commit: one queue task in the store. `precommit` gathers what the final check needs (the last await is the
+      // bounded tab lookup) and returns the entries stored in the single write: the site decision for "always on this
+      // site". `finalCheck` is synchronous and runs in the very continuation that calls `area.set`, so nothing can
+      // interleave between it and the write: that is the point of no return. Residual window: a clear, or a
+      // cancellation, whose event arrives after `set()` started is too late to stop it; a clear that reaches us after
+      // the write is handled like any other external change (the next reconcile removes what storage no longer asks for).
       const allowed = (latest, reachable) =>
         reachable && latest.enabled && latest.sites[origin] !== "never" && api() &&
         !(policy === "always" && latest.sites[origin] !== "always");
       if (!allowed(await settings(), await accessible())) throw new Error("JavaScript permission changed. Ask again.");
       if (signal?.aborted) throw new Error("JavaScript was not approved.");
-      // Everything precommit awaits comes first and everything it checks is synchronous at the end, so nothing can
-      // interleave between its last check and the write: that is the point of no return. A cancellation arriving
-      // later cannot stop the save. What it returns is stored in that same write.
+      let seen = null;
       const precommit = async () => {
         const latest = await settings();
         const reachable = await accessible();
-        // The tab lookup is the last await, and bounded.
         let timer;
         const current = await Promise.race([
           browser.tabs.get(tab.id).catch(() => null),
           new Promise((resolve) => { timer = setTimeout(() => resolve(null), TAB_LOOKUP_MS); }),
         ]);
         clearTimeout(timer);
-        if (!allowed(latest, reachable)) throw new Error("JavaScript permission changed. Ask again.");
-        if (signal?.aborted) throw new Error("JavaScript was not approved.");
-        if (siteOf(current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
+        seen = { latest, reachable, current };
         return decision === "always" && latest.sites[origin] === undefined
           ? { [SETTINGS_KEY]: { ...latest, sites: { ...latest.sites, [origin]: "always" } } }
           : {};
       };
-      return await store.saveScript(script, id, { precommit });
+      const finalCheck = () => {
+        if (clearGeneration !== clearedAt) throw new Error("Perso XXL's data was cleared while this was being approved. Ask again.");
+        if (!allowed(seen.latest, seen.reachable)) throw new Error("JavaScript permission changed. Ask again.");
+        if (signal?.aborted) throw new Error("JavaScript was not approved.");
+        if (siteOf(seen.current?.url)?.origin !== origin) throw new Error("The tab left this site before approval. Ask again on the correct tab.");
+      };
+      return await store.saveScript(script, id, { precommit, finalCheck });
     } finally {
       release();
     }

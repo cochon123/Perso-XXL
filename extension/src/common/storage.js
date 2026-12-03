@@ -49,12 +49,17 @@ export function createStore({
   // task. Other writes, such as a CSS save, never wait for or fail because of the scripts. `precommit`, when given,
   // is the last thing awaited before the write: nothing else runs between its last check and the `area.set` call.
   // What it returns (storage entries) is written in that same single write.
-  const writeAll = async (all, { precommit } = {}) => {
+  // `finalCheck` is synchronous and runs in the same continuation that calls `area.set`, with no await between them.
+  // Returns what `afterWrite` returned (the reconcile's verdict), so callers can report what really happened.
+  const writeAll = async (all, { precommit, finalCheck } = {}) => {
     const touchesScripts = scriptSignature(all) !== signatures.get(all);
     const extra = (await precommit?.()) ?? {};
+    finalCheck?.();
     await area.set({ [MODIFICATIONS]: all, ...extra });
-    if (touchesScripts) await afterWrite?.();
+    return touchesScripts ? await afterWrite?.() : undefined;
   };
+  /** Attaches the reconcile verdict to a returned modification without making it part of the data. */
+  const withApplied = (value, applied) => (value ? Object.defineProperty(value, "applied", { value: applied, enumerable: false }) : value);
 
   /** Validate and write one modification; `all` is mutated. Returns `{ok, value, warnings}` or `{ok:false, errors}`. */
   function put(all, input, id) {
@@ -116,9 +121,10 @@ export function createStore({
      * Called by the background only after validating the site and obtaining approval. `id` (omitted for a new
      * script) must name an existing JavaScript modification of the same origin; that is checked here, inside the
      * write, so nothing can change between the check and the write. `precommit` runs inside the write too, as the
-     * last thing before it, and throws to refuse. What it returns (storage entries) is written in that same write.
+     * last thing awaited before it; what it returns (storage entries) is written in that same write. `finalCheck` is
+     * synchronous, runs in the continuation that calls `area.set`, and throws to refuse.
      */
-    saveScript(script, id, { precommit } = {}) {
+    saveScript(script, id, { precommit, finalCheck } = {}) {
       return exclusive(async () => {
         const all = await readAll();
         let previous = null;
@@ -139,8 +145,7 @@ export function createStore({
         };
         all[newId] = value;
         // The last chance to back out is `precommit`, immediately followed by the one write: the point of no return.
-        await writeAll(all, { precommit });
-        return value;
+        return withApplied(value, await writeAll(all, { precommit, finalCheck }));
       });
     },
 
@@ -150,8 +155,7 @@ export function createStore({
         const all = await readAll();
         if (!all[id]) return null;
         all[id] = { ...all[id], enabled: Boolean(enabled), updatedAt: now() };
-        await writeAll(all);
-        return all[id];
+        return withApplied(all[id], await writeAll(all));
       });
     },
 
@@ -162,7 +166,7 @@ export function createStore({
         const removed = all[id] ?? null;
         if (removed) {
           delete all[id];
-          await writeAll(all);
+          return withApplied(removed, await writeAll(all));
         }
         return removed;
       });

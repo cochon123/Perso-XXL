@@ -244,21 +244,28 @@ Reconciliation is level-triggered (`common/script-intent.js`, `background/site-s
   task, so "disabled" or "deleted" is true in the browser before the call reports success. CSS-only writes never touch it.
 - Anything that may change the desired scripts just requests a reconcile: a `storage.onChanged` whose JavaScript part
   (id, enabled, source, origin) or global toggle changed (a clear included, whoever made the change), startup, the retry
-  alarm, tab events and page loads while the last reconcile was not clean. Requests are coalesced: one running, at most
+  alarm, tab events and page loads while the last reconcile was not clean, and the browser's own `permissions.onAdded` /
+  `onRemoved` for `userScripts` (Firefox: granting or revoking drops or restores what we believed). Requests are coalesced: one running, at most
   one waiting. There is no echo detection: our own writes are just more requests that find nothing to do.
 - Without usable access (no API, or Chrome's "Allow user scripts" is off and every call rejects) nothing can be diffed.
   The status becomes "unknown until the browser allows user scripts", and reconciles keep being requested, with
-  exponential backoff (1 s to a 30 s cap), until one can read the registrations. A registration the browser kept or
+  exponential backoff (1 s to a 30 s cap), until one can read the registrations, but only where there is evidence that
+  registrations could exist: scripts were in use (kept in memory, so a clear cannot erase it), desired scripts exist, or
+  the last successful read was not empty. An untouched install does one probe per startup and sets no timers. A registration the browser kept or
   restores is then found and removed, including after storage was cleared while the API was hidden.
 - `javascriptSync: {pending, unknown, message, used}` is only what the last reconcile found, for the UI. It is rewritten
   only when its content changes, its absence never means clean, and "unknown" is only shown where scripts are, or were,
   in use (`used`), so fresh installs stay quiet. The panel and the settings page follow it live.
 - Access is probed, not assumed: a cheap `getScripts()` runs before an approval is shown and again inside the commit.
 - The approval commit is one store task: `precommit` (settings read, probe, then the bounded tab lookup as the last
-  await, then synchronous checks of permission, access, cancellation and origin) is immediately followed by the single
-  write, which stores the script and, for "always on this site", the site decision together (all or nothing). That is
+  await, then a synchronous final check of permission, access, clear generation, cancellation and origin, made in the same
+  continuation that calls `set()`) is immediately followed by the single write, which stores the script and, for "always on this site", the site decision together (all or nothing). That is
   the point of no return; a cancellation after it cannot undo the save.
-- Tool results and UI texts for disable and delete say whether the browser has applied the change or only saved it.
+- Tool results for disable, delete and save report what the reconcile that ran with the change verified (the store returns
+  its verdict to the caller): "stopped" is said only when the registrations the browser reported afterwards match what
+  storage asks for, never from the stored status. Residual window of the approval commit: a storage clear bumps an
+  in-memory generation that the final check compares, but a clear whose event arrives after `set()` started cannot stop
+  that write (the next reconcile then removes whatever storage no longer asks for).
 
 Residual window: while the browser refuses, a registration that could not be removed stays live inside the browser.
 Nothing inside the user script world can safely check "am I still current" (messaging is off and the page could forge any

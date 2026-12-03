@@ -25,9 +25,12 @@ const deferred = () => {
 function fakeUserScripts() {
   const registered = new Map();
   const worlds = new Map();
-  const state = { off: false };
+  const state = { off: false, rejected: 0 };
   const guard = (fn) => vi.fn(async (...args) => {
-    if (state.off) throw new Error("The extension does not have permission to use user scripts.");
+    if (state.off) {
+      state.rejected += 1;
+      throw new Error("The extension does not have permission to use user scripts.");
+    }
     return fn(...args);
   });
   return {
@@ -69,7 +72,7 @@ function setup({ slowStore } = {}) {
   const data = {};
   const listeners = [];
   const announce = (changes) => listeners.forEach((listener) => listener(structuredClone(changes), "local"));
-  const faults = { failSet: 0, failGet: null, failGetCount: 0, holdGet: null, holdSet: null, sets: [] };
+  const faults = { failSync: false, failSet: 0, failGet: null, failGetCount: 0, holdGet: null, holdSet: null, sets: [] };
   const area = {
     get: async (key) => {
       await faults.holdGet?.(key);
@@ -82,6 +85,7 @@ function setup({ slowStore } = {}) {
     set: async (values) => {
       faults.sets.push(structuredClone(values));
       await faults.holdSet?.(values);
+      if (faults.failSync && "javascriptSync" in values) throw new Error("status write failed");
       if (faults.failSet > 0) {
         faults.failSet -= 1;
         throw new Error("storage write failed");
@@ -97,7 +101,12 @@ function setup({ slowStore } = {}) {
       announce(changes);
     },
   };
+  const permissionListeners = { added: [], removed: [] };
   const browser = {
+    permissions: {
+      onAdded: { addListener: (listener) => permissionListeners.added.push(listener) },
+      onRemoved: { addListener: (listener) => permissionListeners.removed.push(listener) },
+    },
     runtime: { id: "test-extension", getURL: (path) => `moz-extension://test-extension/${path}` },
     storage: { local: area, onChanged: { addListener: (listener) => listeners.push(listener) } },
     tabs: { get: vi.fn(async (id) => ({ id, url: FIRST })) },
@@ -134,7 +143,7 @@ function setup({ slowStore } = {}) {
     return mod;
   };
   const ids = () => [...browser.userScripts.registered.keys()].sort();
-  return { service, store: baseStore, browser, data, area, faults, restart, configure, propose, choose, install, ids };
+  return { service, store: baseStore, browser, data, area, faults, restart, permissionListeners, configure, propose, choose, install, ids };
 }
 
 describe("JavaScript approval", () => {
@@ -532,13 +541,16 @@ describe("revocation that the browser refuses", () => {
       const { browser, area, ids, data, service, install, configure } = setup();
       await configure();
       await install();
+      await new Promise((resolve) => setTimeout(resolve, 30)); // drain the reconciles the setup requested
       browser.userScripts.state.off = true; // Chrome hides the API; it keeps the registration and restores it later
+      const probes = browser.userScripts.state.rejected;
       await area.clear();
-      await vi.waitFor(() => expect(browser.userScripts.getScripts.mock.calls.length).toBeGreaterThan(0));
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      // The clear itself must make us look: a fresh probe fails while access is off.
+      await vi.waitFor(() => expect(browser.userScripts.state.rejected).toBeGreaterThan(probes));
       expect(ids()).toHaveLength(1);
-      expect(await service.syncStatus()).toEqual({ pending: false }); // nothing left in storage that says scripts were used
-      expect(data.javascriptSync).toBeUndefined();
+      // Scripts were in use, and a clear does not erase that: it is still owed and still reported.
+      expect(await service.syncStatus()).toMatchObject({ pending: true });
+      expect(data.javascriptSync).toMatchObject({ pending: true, unknown: true, used: true });
       browser.userScripts.state.off = false;
       later();
       expect((await service.retry()).ok).toBe(true); // storage and getScripts() are all it needs
@@ -898,5 +910,120 @@ describe("unreliable access and the approval commit", () => {
     expect(data2.javascriptPermissions.sites[FIRST]).toBeUndefined();
     expect(await store2.list()).toEqual([]);
     expect(store).toBeTruthy();
+  });
+});
+
+describe("replies, clears, final check, idle installs and permission changes", () => {
+  it("never says a script was stopped from a stored status: only from the verified reconcile result", async () => {
+    const { browser, service, store, faults, install, configure, data } = setup();
+    await configure();
+    const mod = await install();
+    expect(data.javascriptSync.pending).toBe(false); // the old, clean status
+    const dispatcher = createDispatcher({ browser: { tabs: { get: async (id) => ({ id, url: FIRST }) }, windows: {} }, store, scripts: service, delay: async () => {} });
+    browser.userScripts.unregister.mockRejectedValue(new Error("refused"));
+    faults.failSync = true; // and the status cannot be updated either
+    const off = await dispatcher.run("set_modification_enabled", { id: mod.id, enabled: false });
+    expect(off.content[0].text).toMatch(/Saved, but the browser has not applied it yet/);
+    expect(off.content[0].text).not.toMatch(/has stopped it/);
+    expect(await service.syncStatus()).toEqual({ pending: false }); // still the stale status
+    const gone = await dispatcher.run("delete_modification", { id: mod.id });
+    expect(gone.content[0].text).not.toMatch(/has stopped it/);
+  });
+
+  it("refuses an approval that was in flight when storage was cleared", async () => {
+    const gate = deferred();
+    const { area, data, faults, store, propose, choose } = setup();
+    data.javascriptPermissions = { enabled: true, sites: {} };
+    let reads = 0;
+    let held = false;
+    faults.holdGet = (key) => {
+      if (key !== "javascriptPermissions" || ++reads !== 3) return undefined; // 1: entry, 2: after the answer, 3: inside the commit
+      held = true;
+      return gate.promise;
+    };
+    const saving = propose();
+    await choose("once");
+    await vi.waitFor(() => expect(held).toBe(true));
+    await area.clear();
+    data.javascriptPermissions = { enabled: true, sites: {} }; // the user turned it back on; the stale approval must still not land
+    gate.resolve();
+    await expect(saving).rejects.toThrow(/cleared while this was being approved/);
+    expect(await store.list()).toEqual([]);
+    expect(faults.sets.some((values) => "modifications" in values)).toBe(false);
+  });
+
+  it("makes the final checks in the same continuation that starts the write", async () => {
+    const data = {};
+    let interleaved = false;
+    let checked = false;
+    const area = {
+      get: async (key) => ({ [key]: structuredClone(data[key]) }),
+      set: async (values) => {
+        expect(checked).toBe(true);
+        expect(interleaved).toBe(false); // no microtask ran between the final check and the write
+        Object.assign(data, structuredClone(values));
+      },
+    };
+    const store = createStore({ area });
+    const script = validateScript(input, FIRST);
+    await store.saveScript(script, undefined, {
+      precommit: async () => ({}),
+      finalCheck: () => {
+        checked = true;
+        queueMicrotask(() => { interleaved = true; });
+      },
+    });
+    expect(Object.keys(data.modifications)).toHaveLength(1);
+    await expect(store.saveScript(script, undefined, { finalCheck: () => { throw new Error("cancelled"); } })).rejects.toThrow(/cancelled/);
+    expect(Object.keys(data.modifications)).toHaveLength(1);
+  });
+
+  it("does one probe per startup and sets no timers on an untouched install with the API unreadable", async () => {
+    vi.useFakeTimers();
+    try {
+      const { browser, service } = setup();
+      browser.userScripts.state.off = true;
+      const probes = () => browser.userScripts.getScripts.mock.calls.length;
+      expect((await service.sync()).ok).toBe(false);
+      expect(probes()).toBe(1);
+      expect(await service.syncStatus()).toEqual({ pending: false }); // fresh installs stay quiet
+      for (let i = 0; i < 5; i += 1) {
+        vi.setSystemTime(Date.now() + 120_000);
+        await service.retry(); // wake-ups: alarm, tab events, page loads
+      }
+      expect(probes()).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("registers the script again after the permission is revoked and granted again, with unchanged settings", async () => {
+    const { browser, ids, install, configure, permissionListeners, service } = setup();
+    await configure();
+    const mod = await install();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(ids()).toEqual([PREFIX + mod.id]);
+    const real = browser.userScripts;
+    // Firefox: revoking the optional permission drops the registrations and the API with them.
+    browser.userScripts = undefined;
+    real.registered.clear();
+    permissionListeners.removed.forEach((listener) => listener({ permissions: ["userScripts"] }));
+    await vi.waitFor(async () => expect(await service.syncStatus()).toMatchObject({ pending: true }));
+    // Granted again: same background, same settings, same stored script.
+    browser.userScripts = real;
+    permissionListeners.added.forEach((listener) => listener({ permissions: ["userScripts"] }));
+    await vi.waitFor(() => expect(ids()).toEqual([PREFIX + mod.id]));
+    await vi.waitFor(async () => expect(await service.syncStatus()).toEqual({ pending: false }));
+  });
+
+  it("ignores permission changes that are not about user scripts", async () => {
+    const { browser, permissionListeners, configure } = setup();
+    await configure();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const calls = browser.userScripts.getScripts.mock.calls.length;
+    permissionListeners.added.forEach((listener) => listener({ permissions: ["tabs"] }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(browser.userScripts.getScripts.mock.calls.length).toBe(calls);
   });
 });
