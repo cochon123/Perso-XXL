@@ -154,7 +154,7 @@ async function doctor(args) {
   const ctx = defaultContext();
   const waitMs = flagValue(args, "--wait") ? Number(flagValue(args, "--wait")) * 1000 : 3000;
   const { lines, ok } = runDoctor({ ctx, liveHosts: await liveBrowsers(ctx, waitMs) });
-  for (const { ok: good, text } of lines) console.log(`${good ? "ok  " : "FAIL"} ${text}`);
+  for (const { ok: good, text } of lines) console.log(`${good ? "ok  " : /optional\)$/.test(text) ? "note" : "FAIL"} ${text}`);
   console.log(ok ? "\nEverything looks good." : "\nSomething needs attention (see FAIL above).");
   if (!ok) process.exitCode = 1;
 }
