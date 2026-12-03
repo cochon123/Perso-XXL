@@ -3,7 +3,7 @@
 // parseMarkdown(text) is pure: it returns a tree of plain nodes.
 //   block:  {type: "paragraph" | "heading", children: inline[]}
 //           {type: "code", text}
-//           {type: "list", ordered, start, items: inline[][]}
+//           {type: "list", ordered, start, items: [{children: inline[], lists: list[]}]}  (lists = nested lists)
 //   inline: {type: "text", text} | {type: "strong" | "em", children} | {type: "code", text} | {type: "br"}
 //
 // renderMarkdown(nodes, doc) builds DOM from that tree with createElement/createTextNode only. Model text never
@@ -129,7 +129,15 @@ function fenceOpenWidth(line) {
 /** Width of a fence closer line (only backticks and whitespace), or 0. */
 const fenceCloseWidth = (line) => (/^`{3,}$/.test(line.trim()) ? line.trim().length : 0);
 
-const ITEM = /^ {0,3}([-*]|\d{1,9}\.)[ \t]+(\S.*)$/;
+const ITEM = /^([ \t]*)([-*]|\d{1,9}\.)[ \t]+(\S.*)$/;
+const MAX_LIST_DEPTH = 8; // deeper items stay at the deepest level, which keeps indentation lookups constant
+
+/** Width of leading whitespace: a tab counts as four spaces. */
+function indentWidth(lead) {
+  let width = 0;
+  for (const ch of lead) width += ch === "\t" ? 4 : 1;
+  return width;
+}
 
 /** The text of an "# heading" line (1-6 hashes, then a space), or null. Closing hashes need a space before them. */
 function headingText(line) {
@@ -152,6 +160,12 @@ export function parseMarkdown(text, stats) {
   const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
   const blocks = [];
   let para = [];
+  let levels = []; // the open lists, outermost first: {list, indent (of its markers), into (the array that holds it)}
+  const newList = (into, ordered, start) => {
+    const list = { type: "list", ordered, start, items: [] };
+    into.push(list);
+    return list;
+  };
   // widest[i]: the widest closing fence on lines i.., so an opener nothing can close is rejected without scanning.
   const widest = new Array(lines.length + 1).fill(0);
   for (let i = lines.length - 1; i >= 0; i--) widest[i] = Math.max(widest[i + 1], fenceCloseWidth(lines[i]));
@@ -170,6 +184,7 @@ export function parseMarkdown(text, stats) {
       while (fenceCloseWidth(lines[close]) < width) close++; // one exists; the lines scanned are consumed
       tick(close - i);
       flush();
+      levels = [];
       blocks.push({ type: "code", text: lines.slice(i + 1, close).join("\n") });
       i = close;
       continue;
@@ -183,22 +198,45 @@ export function parseMarkdown(text, stats) {
     const heading = headingText(line);
     if (heading) {
       flush();
+      levels = [];
       blocks.push({ type: "heading", children: parseInline(heading, tick) });
       continue;
     }
 
     const item = ITEM.exec(line);
-    // "* { color: red; }" is CSS, not a bullet.
-    if (item && !(item[1].length === 1 && item[2].startsWith("{"))) {
+    const indent = item ? indentWidth(item[1]) : indentWidth(line.slice(0, line.length - line.trimStart().length));
+    tick(1);
+    // "* { color: red; }" is CSS, not a bullet. Indented four or more with no list open is not an item either.
+    if (item && !(item[2].length === 1 && item[3].startsWith("{")) && (levels.length || indent <= 3)) {
       flush();
-      const ordered = item[1].length > 1;
-      const content = parseInline(item[2], tick);
-      const last = blocks.at(-1);
-      if (last?.type === "list" && last.ordered === ordered) last.items.push(content);
-      else blocks.push({ type: "list", ordered, start: ordered ? parseInt(item[1], 10) : 1, items: [content] });
+      const ordered = item[2].length > 1;
+      const start = ordered ? parseInt(item[2], 10) : 1;
+      while (levels.length > 1 && indent < levels.at(-1).indent) levels.pop();
+      let level = levels.at(-1);
+      if (level && indent >= level.indent + 2 && levels.length < MAX_LIST_DEPTH) {
+        const into = level.list.items.at(-1).lists; // nested: hangs off the item above
+        level = { list: newList(into, ordered, start), indent, into };
+        levels.push(level);
+      } else if (!level || level.list.ordered !== ordered) {
+        const into = level ? level.into : blocks; // same depth, other kind of list
+        level = { list: newList(into, ordered, start), indent: level ? level.indent : indent, into };
+        levels[Math.max(levels.length - 1, 0)] = level;
+      }
+      level.list.items.push({ children: parseInline(item[3], tick), lists: [] });
       continue;
     }
 
+    if (levels.length && indent >= 2) {
+      // An indented line without a marker continues the text of the item it sits under.
+      let k = levels.length - 1;
+      while (k > 0 && levels[k].indent >= indent) k--;
+      const { children } = levels[k].list.items.at(-1);
+      children.push({ type: "br" });
+      for (const node of parseInline(line.trim(), tick)) children.push(node);
+      continue;
+    }
+
+    levels = [];
     para.push(line.trim());
   }
   flush();
@@ -221,6 +259,18 @@ function renderInline(nodes, doc, parent) {
   }
 }
 
+function renderList(node, doc) {
+  const list = doc.createElement(node.ordered ? "ol" : "ul");
+  if (node.ordered && node.start !== 1) list.start = node.start; // a parsed integer, not model text
+  for (const item of node.items) {
+    const li = doc.createElement("li");
+    renderInline(item.children, doc, li);
+    for (const nested of item.lists) li.append(renderList(nested, doc));
+    list.append(li);
+  }
+  return list;
+}
+
 /** Build DOM for a parsed tree. Returns a DocumentFragment. */
 export function renderMarkdown(nodes, doc = document) {
   const frag = doc.createDocumentFragment();
@@ -232,14 +282,7 @@ export function renderMarkdown(nodes, doc = document) {
       pre.append(code);
       frag.append(pre);
     } else if (node.type === "list") {
-      const list = doc.createElement(node.ordered ? "ol" : "ul");
-      if (node.ordered && node.start !== 1) list.start = node.start; // a parsed integer, not model text
-      for (const item of node.items) {
-        const li = doc.createElement("li");
-        renderInline(item, doc, li);
-        list.append(li);
-      }
-      frag.append(list);
+      frag.append(renderList(node, doc));
     } else {
       const p = doc.createElement("p");
       if (node.type === "heading") {

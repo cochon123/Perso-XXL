@@ -164,6 +164,48 @@ describe("markdown: second review", () => {
   });
 });
 
+describe("markdown: nested lists", () => {
+  it("nests indented items under their parent and keeps the outer numbering", () => {
+    expect(html("1. Open Settings\n   1. Select Privacy\n   2. Turn off tracking\n2. Reload")).toBe(
+      "<ol><li>Open Settings<ol><li>Select Privacy</li><li>Turn off tracking</li></ol></li><li>Reload</li></ol>",
+    );
+  });
+
+  it("mixes unordered inside ordered and the other way round", () => {
+    expect(html("1. Steps\n   - one\n   - two\n2. Done\n   * x")).toBe(
+      "<ol><li>Steps<ul><li>one</li><li>two</li></ul></li><li>Done<ul><li>x</li></ul></li></ol>",
+    );
+    expect(html("- a\n  1. b\n  2. c")).toBe("<ul><li>a<ol><li>b</li><li>c</li></ol></li></ul>");
+  });
+
+  it("goes three levels deep and comes back out", () => {
+    expect(html("- a\n  - b\n    - c\n  - d\n- e")).toBe(
+      "<ul><li>a<ul><li>b<ul><li>c</li></ul></li><li>d</li></ul></li><li>e</li></ul>",
+    );
+  });
+
+  it("gives each nested ordered list its own start number", () => {
+    const box = document.createElement("div");
+    box.append(markdownToDom("1. a\n   5. b\n   6. c\n2. d"));
+    const [outer, inner] = box.querySelectorAll("ol");
+    expect(outer.hasAttribute("start")).toBe(false);
+    expect(inner.start).toBe(5);
+  });
+
+  it("nests with a tab", () => {
+    expect(html("- a\n\t- b")).toBe("<ul><li>a<ul><li>b</li></ul></li></ul>");
+  });
+
+  it("continues an item's text on an indented line without a marker", () => {
+    expect(html("- first\n  more of first\n- second")).toBe("<ul><li>first<br>more of first</li><li>second</li></ul>");
+    expect(html("1. a\n   - b\n     tail")).toBe("<ol><li>a<ul><li>b<br>tail</li></ul></li></ol>");
+  });
+
+  it("ends the list on an unindented paragraph", () => {
+    expect(html("- a\n  - b\ntext\n- c")).toBe("<ul><li>a<ul><li>b</li></ul></li></ul><p>text</p><ul><li>c</li></ul>");
+  });
+});
+
 describe("markdown: work grows linearly", () => {
   const steps = (text) => {
     const stats = {};
@@ -181,6 +223,9 @@ describe("markdown: work grows linearly", () => {
     "unclosed fences": (n) => "```a\n".repeat(n),
     "wide opener, narrow closers": (n) => "````a\n```\n".repeat(n),
     "heading spaces": (n) => `# a${" ".repeat(n)}b`,
+    "deep nesting going up and down": (n) => Array.from({ length: n }, (_, i) => `${"  ".repeat(i % 12)}- a\n`).join(""),
+    "deep nesting with continuations": (n) => "- a\n  - b\n    - c\n".repeat(n / 3) + "  tail\n".repeat(n),
+    "ever-deeper ordered list": (n) => Array.from({ length: n }, (_, i) => `${" ".repeat(Math.min(i, 40) * 2)}1. a\n`).join(""),
   };
   for (const [name, make] of Object.entries(inputs)) {
     it(`${name}: doubling the input roughly doubles the steps`, () => {
