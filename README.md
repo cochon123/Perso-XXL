@@ -6,14 +6,16 @@
 "Hide Shorts on YouTube." "Make Hacker News dark." "Hide every video from MrBeast."<br/>
 Your changes are saved per site, come back every visit, and can be turned off in one click.</p>
 
-<p align="center"><img src="docs/media/landing-hero.webp" alt="Perso XXL: make every app truly yours" width="860" /></p>
+<p align="center"><img src="docs/media/landing-hero.webp" alt="The Perso XXL landing page: describe a website, make it yours" width="860" /></p>
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="site/pictures/Boring_yt.webp" alt="A plain YouTube-style home page" width="420" /><br/><em>Before</em></td>
-    <td align="center" width="50%"><img src="site/pictures/One-piece_yt.webp" alt="The same page restyled with a One Piece theme" width="420" /><br/><em>After: "give YouTube a One Piece theme"</em></td>
+    <td align="center" width="50%"><img src="site/pictures/fixture-before.webp" alt="A plain demo video page" width="420" /><br/><em>Before</em></td>
+    <td align="center" width="50%"><img src="site/pictures/fixture-dark.webp" alt="The same page made dark and calm by Perso XXL" width="420" /><br/><em>After: "make this site dark and calm"</em></td>
   </tr>
 </table>
+
+<p align="center"><sub>Real screenshots of the extension changing the repo's demo page (<code>tests/e2e/fixture.html</code>).</sub></p>
 
 ---
 
@@ -95,15 +97,15 @@ To allow behavior changes like setting playback speed, open Perso XXL settings a
 
 When an agent proposes JavaScript, the browser opens a window with the exact site, the proposed behavior, and the source code. You can approve the current script, approve future requests for that site, decline this request, or decline future requests. Use **Ask again** in settings to clear a saved decision. Approving a script allows that version to run on later visits to the same origin.
 
-JavaScript changes are registered with the browser and start on the next load of the page. Saving, disabling, or deleting one takes effect then: a script already running on an open page keeps running until you reload it. The panel and settings mark these changes with a JavaScript label. Imported scripts require a fresh proposal and approval.
+JavaScript changes are registered with the browser and start on the next page load. If the panel or settings say removal is pending, the browser can still run the old script until removal is confirmed. Reload open pages to clear effects from scripts that already ran. Imported scripts require a fresh proposal and approval.
 
 Scripts run apart from the extension and the site’s JavaScript. The browser’s content security policy and the script runner restrict common direct network APIs. Scripts still share the page’s DOM and can cause the page to make requests.
 
 ## Is this safe?
 
-- **No code from the AI runs in your pages.** Changes are CSS and a small set of declarative
-  actions (hide, restyle, move, insert sanitized HTML, change text). Scripts, event handlers and
-  `javascript:` links are rejected.
+- **JavaScript is opt-in.** The default changes use CSS and declarative actions such as hiding elements,
+  restyling, or inserting sanitized HTML. JavaScript changes require approval through the browser window
+  or a saved approval for that site.
 - **Your subscriptions stay yours.** Perso XXL never reads or copies Claude/ChatGPT login tokens;
   it only runs the official `claude` / `codex` programs, the same way you would in a terminal.
 - **Only this computer can drive your browser.** The helper opens no network port: the browser starts it through
